@@ -1,7 +1,6 @@
 """Claude Subscription DirectSDK (Experimental) — standalone Hermes model-provider registration."""
 from datetime import datetime, timezone
 import logging
-import math
 import os
 import shutil
 
@@ -10,11 +9,21 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, native_model
-    from .directsdk_setup import INSTALL_HINT, _resolve
+    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from .directsdk_setup import INSTALL_HINT, _resolve, proxy_routing
+    from .extra_usage import usage_percent as _percent
+    # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
+    # and a lazy relative import inside a method then fails as "No module named 'directsdk'".
+    from . import directsdk as _directsdk
+    from . import directsdk_setup as _directsdk_setup
+    from . import login_pool as _login_pool
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, native_model
-    from directsdk_setup import INSTALL_HINT, _resolve
+    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from directsdk_setup import INSTALL_HINT, _resolve, proxy_routing
+    from extra_usage import usage_percent as _percent
+    import directsdk as _directsdk
+    import directsdk_setup as _directsdk_setup
+    import login_pool as _login_pool
 
 logger = logging.getLogger(__name__)
 
@@ -24,19 +33,12 @@ _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
 
 
-USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 # A `limits[]` kind maps to a fixed label; a model-scoped limit reads "<model> week" (Fable's own
 # weekly limit); any other kind keeps its raw name so a new limit still shows.
 LIMIT_LABELS = {'session': 'Current session', 'weekly_all': 'Current week'}
 # The older top-level windows, for a response without `limits` (core's Anthropic fetcher reads these).
 LEGACY_WINDOWS = (('five_hour', 'Current session'), ('seven_day', 'Current week'),
                   ('seven_day_opus', 'Opus week'), ('seven_day_sonnet', 'Sonnet week'))
-
-
-def _percent(value, fraction=False):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    return value * 100.0 if fraction and value <= 1 else float(value)
 
 
 def _reset_at(value):
@@ -49,54 +51,83 @@ def _reset_at(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _money(value):
+    """``{amount_minor, currency, exponent}`` -> ``"12.34 USD"``; anything else -> None."""
+    if not isinstance(value, dict):
+        return None
+    minor, exponent = value.get('amount_minor'), value.get('exponent', 2)
+    if _percent(minor) is None or isinstance(exponent, bool) or not isinstance(exponent, int) or not 0 <= exponent <= 6:
+        return None
+    return f"{minor / 10 ** exponent:.{exponent}f} {value.get('currency') or 'USD'}"
+
+
+def _usage_details(payload, windows):
+    """Extra usage, spend, per-surface and per-model lines; shown whatever shape the windows came in."""
+    from agent.account_usage import AccountUsageWindow
+    details = []
+    extra = payload.get('extra_usage') if isinstance(payload.get('extra_usage'), dict) else None
+    if extra is not None:
+        spent, cap = _percent(extra.get('used_credits')), _percent(extra.get('monthly_limit'))
+        currency = extra.get('currency') or 'USD'
+        if not extra.get('is_enabled'):
+            reason = extra.get('disabled_reason')
+            details.append('Extra usage: off' + (f' ({reason})' if isinstance(reason, str) and reason else ''))
+        elif spent is not None and cap is not None:
+            details.append(f'Extra usage: {spent:.2f} / {cap:.2f} {currency}')
+        else:
+            details.append('Extra usage: on' + (f', {spent:.2f} {currency} used' if spent is not None else ''))
+    spend = payload.get('spend') if isinstance(payload.get('spend'), dict) else {}
+    used, limit = _money(spend.get('used')), _money(spend.get('limit'))
+    if used:
+        details.append(f'Usage credits spent: {used}' + (f' of {limit}' if limit else ''))
+    breakdown = payload.get('seven_day_breakdown') if isinstance(payload.get('seven_day_breakdown'), dict) else {}
+    rows = breakdown.get('rows') if isinstance(breakdown.get('rows'), list) else []
+    rows = [row for row in rows if isinstance(row, dict)]
+    shares = [f"{row.get('display_name') or row.get('key')} {round(_percent(row.get('percent')))}%"
+              for row in rows if _percent(row.get('percent')) is not None]
+    if shares:
+        details.append('This week by surface: ' + ', '.join(shares))
+    # get_usage's model_scoped utilization is a 0-100 percent, like limits[].percent (Fable 0 / 0 on 2.1.319).
+    shown = {window.label for window in windows}
+    for row in payload.get('model_scoped') if isinstance(payload.get('model_scoped'), list) else ():
+        name = row.get('display_name') if isinstance(row, dict) else None
+        if isinstance(name, str) and name and f'{name} week' not in shown:
+            windows.append(AccountUsageWindow(label=f'{name} week', used_percent=_percent(row.get('utilization')),
+                                              reset_at=_reset_at(row.get('resets_at'))))
+    return details
+
+
 def usage_windows(payload):
-    """`/api/oauth/usage` body -> (windows, detail lines). Untrusted shapes degrade, never raise."""
+    """Plan-limits body (Claude Code's `get_usage` `rate_limits`, the `/api/oauth/usage` shape) -> (windows, detail lines). Untrusted shapes degrade, never raise."""
     from agent.account_usage import AccountUsageWindow
     limits = payload.get('limits')
     limits = [entry for entry in limits if isinstance(entry, dict)] if isinstance(limits, list) else []
-    if limits:
-        windows = []
-        for entry in limits:
-            kind = entry.get('kind')
-            scope = entry.get('scope') if isinstance(entry.get('scope'), dict) else {}
-            model = scope.get('model') if isinstance(scope.get('model'), dict) else {}
-            name = model.get('display_name')
-            label = (LIMIT_LABELS.get(kind) if isinstance(kind, str) else None) or (
-                f'{name} week' if isinstance(name, str) and name else str(kind or 'unknown'))
-            windows.append(AccountUsageWindow(label=label, used_percent=_percent(entry.get('percent')),
-                                              reset_at=_reset_at(entry.get('resets_at'))))
-        return windows, []
     windows = []
-    for key, label in LEGACY_WINDOWS:
-        window = payload.get(key)
-        used = _percent(window.get('utilization'), fraction=True) if isinstance(window, dict) else None
-        if used is not None:
-            windows.append(AccountUsageWindow(label=label, used_percent=used, reset_at=_reset_at(window.get('resets_at'))))
-    extra = payload.get('extra_usage') if isinstance(payload.get('extra_usage'), dict) else {}
-    spent, cap = _percent(extra.get('used_credits')), _percent(extra.get('monthly_limit'))
-    details = [f"Extra usage: {spent:.2f} / {cap:.2f} {extra.get('currency') or 'USD'}"] if (
-        extra.get('is_enabled') and spent is not None and cap is not None) else []
-    return windows, details
+    for entry in limits:
+        kind = entry.get('kind')
+        scope = entry.get('scope') if isinstance(entry.get('scope'), dict) else {}
+        model = scope.get('model') if isinstance(scope.get('model'), dict) else {}
+        name = model.get('display_name')
+        label = (LIMIT_LABELS.get(kind) if isinstance(kind, str) else None) or (
+            f'{name} week' if isinstance(name, str) and name else str(kind or 'unknown'))
+        windows.append(AccountUsageWindow(label=label, used_percent=_percent(entry.get('percent')),
+                                          reset_at=_reset_at(entry.get('resets_at'))))
+    if not limits:
+        for key, label in LEGACY_WINDOWS:
+            window = payload.get(key)
+            used = _percent(window.get('utilization'), fraction=True) if isinstance(window, dict) else None
+            if used is not None:
+                windows.append(AccountUsageWindow(label=label, used_percent=used, reset_at=_reset_at(window.get('resets_at'))))
+    return windows, _usage_details(payload, windows)
 
 
-def _subscription_token():
-    """The OAuth token native runs on, read-only: `CLAUDE_CODE_OAUTH_TOKEN`, else the Claude Code login.
-
-    Never core's `resolve_anthropic_token`: it refreshes an expired login, and Claude's refresh
-    tokens are single-use, so a refresh here would race native's own and can log the user out.
-    """
-    from agent.anthropic_credentials import is_claude_code_token_valid, read_claude_code_credentials
-    token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '').strip()
-    if token:
-        return token, None
-    creds = read_claude_code_credentials()
-    if not creds or not creds.get('accessToken'):
-        return None, 'no Claude Code login found (run `claude` and log in)'
+def _delegated_child(cache_scope_id):
+    """Whether core stamped this request's cache scope as one a parent's delegated children share (``sub_<hash>``)."""
     try:
-        valid = is_claude_code_token_valid(creds)
-    except (TypeError, ValueError):
-        valid = False
-    return (creds['accessToken'], None) if valid else (None, 'token expired (run `claude` once to refresh)')
+        from agent.prompt_cache_scope import is_sibling_cache_scope
+    except ImportError:  # a core without the helper mints the same prefix
+        return isinstance(cache_scope_id, str) and cache_scope_id.startswith('sub_')
+    return is_sibling_cache_scope(cache_scope_id)
 
 
 class ClaudeOAuthDirectSDKProfile(ProviderProfile):
@@ -131,11 +162,7 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
                           label=format_cost_label(amount), notes=('native API list-price equivalent; not subscription invoice; extra usage unknown',))
 
     def create_client(self, **client_kwargs):
-        try:
-            from .directsdk import Client
-        except ImportError:
-            from directsdk import Client
-        return Client(**client_kwargs)
+        return _directsdk.Client(**client_kwargs)
 
     def fetch_models(self, **kwargs):
         # No HTTP /models endpoint: the account's own picker (CLI `initialize` handshake) is the
@@ -144,67 +171,94 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
         return [row["id"] for row in rows] if rows else None
 
     def setup_status(self, **kwargs):
-        try:
-            from .directsdk_setup import setup_status
-        except ImportError:
-            from directsdk_setup import setup_status
-        return setup_status(**kwargs)
+        return _directsdk_setup.setup_status(**kwargs)
 
     def discover_models(self, **kwargs):
-        try:
-            from .directsdk_setup import discover_models
-        except ImportError:
-            from directsdk_setup import discover_models
-        return discover_models(**kwargs)
+        return _directsdk_setup.discover_models(**kwargs)
 
-    def build_api_kwargs_extras(self, *, reasoning_config=None, **_):
-        return ({'reasoning': dict(reasoning_config)} if reasoning_config else {}), {}
+    def build_api_kwargs_extras(self, *, reasoning_config=None, **context):
+        extra = {'reasoning': dict(reasoning_config)} if reasoning_config else {}
+        # Hermes' auxiliary calls (call_llm: compression summaries, titles) reach this hook without the
+        # conversation context its chat path always passes (session_id). Mark them so the client can skip
+        # a message cache write that no later request would read.
+        auxiliary = context.get('task') is not None or 'session_id' not in context
+        top = {'hermes_auxiliary': True} if auxiliary else {}
+        # A delegated child never uses the 1h cache tier in core (``_apply_child_cache_ttl``), but core can only
+        # clamp the markers it builds, and here native places them: a `claude -p` turn is Claude Code's main
+        # conversation, which asks for one hour on a subscription. Say 5m for the child's requests.
+        if _delegated_child(context.get('cache_scope_id')):
+            top['hermes_cache_ttl'] = '5m'
+        return extra, top
 
     def fetch_account_usage(self, *, base_url=None, api_key=None):
-        """`/usage` plan limits: one GET, and every failure is an `Unavailable:` line, never a raise."""
-        import httpx
+        """`/usage` plan limits, asked of Claude Code itself; every failure is an `Unavailable:` line, never a raise."""
         from agent.account_usage import AccountUsageSnapshot
 
         def snapshot(windows=(), details=(), reason=None):
-            return AccountUsageSnapshot(provider=self.name, source='oauth_usage_api', fetched_at=datetime.now(timezone.utc),
+            return AccountUsageSnapshot(provider=self.name, source='claude_code_get_usage', fetched_at=datetime.now(timezone.utc),
                                         title='Claude plan limits', windows=tuple(windows), details=tuple(details),
                                         unavailable_reason=reason)
 
-        token, reason = _subscription_token()
-        if not token:
-            return snapshot(reason=reason)
-        headers = {'Authorization': f'Bearer {token}', 'anthropic-beta': 'oauth-2025-04-20',
-                   'Accept': 'application/json', 'User-Agent': 'claude-code/2.1.0'}
+        # Private proxy mode: the proxy picks the account generation runs on, so the local login's limits would
+        # describe an unrelated account. Decided before Claude Code is asked; an incomplete or invalid
+        # pair fails here with the same error generation raises.
         try:
-            # Under core's 10 s hook deadline, so a slow API still prints a reason.
-            with httpx.Client(timeout=8.0) as client:
-                response = client.get(USAGE_URL, headers=headers)
-        except httpx.HTTPError:
-            return snapshot(reason='could not reach the usage API')
-        if response.status_code in (401, 403):
-            return snapshot(reason='token rejected (run `claude` once to refresh)')
-        if not 200 <= response.status_code < 300:
-            return snapshot(reason=f'usage API returned HTTP {response.status_code}')
-        try:
-            payload = response.json()
-        except ValueError:
-            return snapshot(reason='usage API returned an unreadable response')
-        return snapshot(*usage_windows(payload if isinstance(payload, dict) else {}))
+            _, proxy_key, _ = proxy_routing(os.environ)
+        except ValueError as error:
+            return snapshot(reason=str(error))
+        if proxy_key is not None:
+            return snapshot(reason='account limits are chosen by the private subscription proxy and are not exposed here')
+        # The pooled login core is on for this profile (`api_key`), so /usage shows that account's windows.
+        limits, reason = _directsdk_setup.fetch_usage(login=_directsdk_setup.pool_login(api_key))
+        windows, details = usage_windows(limits) if limits is not None else ((), ())
+        return snapshot(windows, details, reason)
+
+
+# The server's 400 when it bills a request to extra usage the account cannot draw (P#296; Team/Enterprise
+# "Ask your workspace admin", individual plans "Add more at claude.ai/settings/usage").
+THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
+
+
+def _plan_limit(message):
+    # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
+    # no fallback: the next provider in the chain may be paid API usage.
+    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
+            'error_context': {'usage_window': True, 'display_message': message}}
 
 
 def classify_api_error(error, **_):
     # Hermes' stale-call watchdog stops a hung call through Client.cancel(), so its kill comes back as our cancel
     # error, which Hermes would retry as unknown: classify it as the timeout it is. A user interrupt never arrives
     # as this error; Hermes marks its request cancelled first, drops ours and raises InterruptedError.
-    if isinstance(error, RuntimeError) and str(error) == 'Claude request cancelled':
+    if isinstance(error, RuntimeError) and (str(error) == 'Claude request cancelled'
+                                            or type(error).__name__ == 'SlotCapacityCancelled'):
         return {'reason': 'timeout'}
+    if type(error).__name__ == 'ClaudeUpstreamConfigError':
+        # The profile's gateway setting is wrong: no retry fixes it, and no provider switch should hide it.
+        return {'reason': 'format_error', 'retryable': False, 'should_fallback': False}
+    if type(error).__name__ == 'ClaudeExtraUsageBlocked':
+        return _plan_limit(str(error))
+    if type(error).__name__ == 'ClaudeAPIError' and THIRD_PARTY_EXTRA_USAGE in str(error).lower():
+        return _plan_limit(
+            'Claude refused this request and would bill it to extra usage ("Third-party apps now draw from your '
+            'extra usage"), which this account cannot draw now. Claude Code runs as `hermes-agent` for this '
+            'provider. Check the plan and extra-usage settings at https://claude.ai/settings/usage (on Team or '
+            f'Enterprise, your workspace admin controls them). Upstream said: {str(error)[:400]}')
+    # A request refused before Claude Code starts fails the same way on every retry; another provider may serve it.
+    # Matched by class name: the plugin can load as a package or as top-level modules, so the class may be either copy.
+    if type(error).__name__ == 'ClaudeModelNotFound':
+        # Another vendor's model id: no retry serves it here, and the configured fallback may.
+        return {'reason': 'model_not_found', 'retryable': False, 'should_fallback': True}
+    if type(error).__name__ == 'RequestRejected':
+        return {'reason': 'format_error', 'retryable': False, 'should_fallback': True}
     return None
 
 
 profile = ClaudeOAuthDirectSDKProfile(
     name='claude-subscription-directsdk-experimental',
-    display_name='Claude Subscription DirectSDK (Experimental)',
-    description='Claude Subscription DirectSDK (Experimental) (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
+    # Short on purpose (#699): pickers render "<label> · <model>" and a narrow one cuts the model id off.
+    display_name='Claude Code (subscription)',
+    description='Claude Subscription DirectSDK, experimental (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
     api_mode='chat_completions',
     auth_type='external_process',
     supports_health_check=False,
@@ -218,11 +272,20 @@ profile = ClaudeOAuthDirectSDKProfile(
     process_args=(),
     process_command_env_vars=('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND',),
     default_aux_model='claude-sonnet-5[1m]',
-    fallback_models=tuple(MODEL_METADATA),
+    # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
+    fallback_models=PICKER_ROUTES,
     model_aliases={alias: native_model(alias) for alias in ALIASES},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.
     classify_api_error=classify_api_error,
 )
+# Attribute assignment keeps the plugin loadable on hosts predating this capability.
+# Newer hosts use it to avoid buffering a healthy native stream behind a stale-call timer.
+profile.supports_streaming = True
+# Schema-less json_object is refused (only json_schema maps to native structured output); Hermes drops it up front.
+profile.unsupported_response_formats = ('json_object',)
+# `hermes auth add/status` for several Claude logins in this profile's credential pool (#441). A plain attribute
+# like the two above; on a core without the external-process pool seam, `add` refuses with what to update.
+profile.auth_handler = _login_pool.auth_handler
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

@@ -29,6 +29,12 @@ def test_host_history_edits_replay_canonical_visible_blocks():
     assert native.prepare_history(history)[1][1]["message"]["content"] == blocks
     # Hooks still own visible assistant content: an edit must drop the stale signed thinking and replay
     # canonical text and tool_use built from the host message.
+    history[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"path": "edited", "content": "replacement"})
+    args_frame = native.prepare_history(history)[1][1]["message"]
+    assert [b["type"] for b in args_frame["content"]] == ["text", "tool_use"]
+    assert args_frame["content"][0]["text"] == "Writing."
+    assert args_frame["content"][-1]["input"] == {"path": "edited", "content": "replacement"}
+    history[1]["tool_calls"] = copy.deepcopy(original[1]["tool_calls"])
     history[1]["content"] = "Hook replacement"
     frame = native.prepare_history(history)[1][1]["message"]
     assert [b["type"] for b in frame["content"]] == ["text", "tool_use"]
@@ -80,3 +86,20 @@ print(json.dumps({'type':'result','subtype':'success','usage':{'input_tokens':1,
         assert not client._requests
     finally:
         client.close()
+
+
+def test_replayed_carrier_drops_native_usage_so_compression_does_not_trip_the_local_size_gate():
+    """#92: native gates each request locally on the newest assistant message's `usage`. A replayed
+    carrier kept the usage of the request that produced it, so right after Hermes compressed the history
+    native still saw the pre-compression size and refused with "Prompt is too long" without sending.
+    `usage` is local metadata (never part of the wire request), so the replay drops it."""
+    usage = {"input_tokens": 158258, "output_tokens": 900, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    msg = {"role": "assistant", "content": "Done."}
+    natives = [{"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "Done."}], "usage": usage, "stop_reason": "end_turn"}]
+    msg["reasoning_details"] = [{"type": native.CARRIER, "version": 1, "projection": native.projection(msg), "messages": natives}]
+    history = [{"role": "user", "content": "go"}, msg, {"role": "user", "content": "STILL IN PROGRESS"}]
+    original = copy.deepcopy(history)
+    frame = native.prepare_history(history)[1][1]["message"]
+    assert "usage" not in frame
+    assert frame == {k: v for k, v in natives[0].items() if k != "usage"}
+    assert history == original  # the stored carrier keeps its usage; only the replayed copy drops it

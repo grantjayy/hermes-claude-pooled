@@ -17,6 +17,11 @@ from directsdk_admission import upstream_closed
 
 NATIVE = r'''
 import json, os, sys, urllib.request, urllib.error
+if os.environ.get('CHILD_RECEIPT'):
+    with open(os.environ['CHILD_RECEIPT'], 'w') as f:
+        json.dump({'oauth_absent': 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ,
+                   'proxy_auth': os.environ.get('ANTHROPIC_AUTH_TOKEN') == 'fixture-proxy-key',
+                   'relay_selected': os.environ['ANTHROPIC_BASE_URL'] != os.environ['EXPECTED_UPSTREAM']}, f)
 for line in sys.stdin:
     frame=json.loads(line)
     if frame.get('shouldQuery') is False:
@@ -35,12 +40,26 @@ print(json.dumps({'type':'result','subtype':'success','usage':{'input_tokens':0,
 '''
 
 
+@pytest.fixture(params=['direct', 'proxy'])
+def upstream_env(request, tmp_path):
+    def build(url):
+        env = {'PATH': os.defpath, 'HOME': str(tmp_path)}
+        if request.param == 'proxy':
+            env.update(CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL=url,
+                       CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY='fixture-proxy-key')
+        else:
+            env['ANTHROPIC_BASE_URL'] = url
+        return env
+    return build
+
+
 @pytest.mark.parametrize('stop', ['end_turn', 'max_tokens', 'model_context_window_exceeded'])
-def test_first_response_owns_usage_and_stops_recovery(tmp_path, stop):
+@pytest.mark.parametrize('streaming', [False, True])
+def test_first_response_owns_usage_and_stops_recovery(tmp_path, upstream_env, stop, streaming):
     calls = []
     usage = {'input_tokens':0, 'output_tokens':0, 'cache_read_input_tokens':0, 'cache_creation_input_tokens':0}
     class Peer(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, format, *args): pass
         def do_POST(self):
             calls.append(self.path)
             self.rfile.read(int(self.headers['Content-Length']))
@@ -57,9 +76,15 @@ def test_first_response_owns_usage_and_stops_recovery(tmp_path, stop):
     peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
     thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
     native=tmp_path/'native.py'; native.write_text(NATIVE)
-    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    client=directsdk.Client(command=[sys.executable,str(native)],env=upstream_env(f'http://127.0.0.1:{peer.server_port}'))
     try:
-        result=client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}])
+        result=client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}],stream=streaming)
+        if streaming:
+            chunks=list(result)
+            assert ''.join(c.choices[0].delta.content or '' for c in chunks if c.choices)=='FIRST'
+            assert chunks[-1].usage.prompt_tokens==0
+            assert len(calls)==1
+            return
         assert len(calls)==1
         assert result.choices[0].message.content=='FIRST'
         assert result.choices[0].finish_reason==('stop' if stop=='end_turn' else 'length')
@@ -69,7 +94,139 @@ def test_first_response_owns_usage_and_stops_recovery(tmp_path, stop):
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
+# Native retries a 401: Claude Code refreshes the shared login and re-issues the whole request (#162).
+# AUTH_ATTEMPTS bounds the loop; a 400 admission denial is a plain HTTPError that ends it.
+NATIVE_AUTH_RETRY = r'''
+import json, os, sys, urllib.request, urllib.error
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get('shouldQuery') is False:
+        print(json.dumps({'type':'result','num_turns':0}),flush=True)
+        continue
+    break
+url=os.environ['ANTHROPIC_BASE_URL']+'/v1/messages'
+for _ in range(int(os.environ['AUTH_ATTEMPTS'])):
+    code = None
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, data=b'{}', headers={'Content-Type':'application/json'}), timeout=5).read()
+        code = 200
+    except urllib.error.HTTPError as e:
+        code = e.code
+    if code != 401:
+        break
+print(json.dumps({'type':'assistant','message':{'id':'first','role':'assistant','content':[{'type':'text','text':'FIRST'}]}}))
+print(json.dumps({'type':'stream_event','event':{'type':'message_stop'}}))
+print(json.dumps({'type':'result','subtype':'success','usage':{'input_tokens':0,'output_tokens':0}}))
+'''
 
+
+def _auth_answer(status, err_type='authentication_error', message='OAuth access token has been revoked.'):
+    return (status, json.dumps({'type':'error','error':{'type':err_type,'message':message}}).encode())
+
+
+def _sse_answer():
+    events = [
+        {'type':'message_start','message':{'id':'first','role':'assistant','model':'sonnet','content':[], 'usage':{'input_tokens':0,'output_tokens':0}}},
+        {'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}},
+        {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'FIRST'}},
+        {'type':'content_block_stop','index':0},
+        {'type':'message_delta','delta':{'stop_reason':'end_turn'},'usage':{'input_tokens':0,'output_tokens':0}},
+        {'type':'message_stop'},
+    ]
+    return (200, ''.join('data: '+json.dumps(e)+'\n\n' for e in events).encode())
+
+
+def _auth_client(tmp_path, peer, attempts):
+    env = {'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}',
+           'AUTH_ATTEMPTS': str(attempts)}
+    native=tmp_path/'native_auth.py'; native.write_text(NATIVE_AUTH_RETRY)
+    return directsdk.Client(command=[sys.executable,str(native)],env=env)
+
+
+class ScriptedPeer(ThreadingHTTPServer):
+    """Answers the relay forwards in upstream-turn order; a request the gate denies never arrives."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        super().__init__(('127.0.0.1',0), PeerHandler)
+
+
+class PeerHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        if not self.server.answers:
+            self.send_response(500); self.end_headers(); return
+        status, body = self.server.answers.pop(0)
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_a_revoked_oauth_login_gets_one_refresh_retry_upstream(tmp_path):
+    """#162: after an upstream 401 authentication error, native's refresh re-issue reaches upstream
+    and the refreshed login serves the turn, instead of the refreshed token never being used."""
+    answers = [_auth_answer(401), _sse_answer()]
+    peer = ScriptedPeer(answers)
+    thread = threading.Thread(target=peer.serve_forever, daemon=True); thread.start()
+    try:
+        client = _auth_client(tmp_path, peer, attempts=2)
+        try:
+            result = client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+            assert result.choices[0].message.content == 'FIRST'
+            assert result.choices[0].finish_reason == 'stop'
+            assert result.usage.native_admission.upstream_requests == 1
+            assert result.usage.native_admission.blocked_requests == 0
+        finally:
+            client.close()
+        assert not peer.answers  # both upstream attempts reached the peer
+    finally:
+        peer.shutdown(); thread.join(timeout=3); peer.server_close()
+
+
+def test_a_second_401_keeps_the_gate_closed(tmp_path):
+    """A login Anthropic still rejects cannot be refreshed away: one retry is allowed, then the
+    gate denies again and Hermes gets the real 401 with the revocation text, exit code and all."""
+    peer = ScriptedPeer([_auth_answer(401), _auth_answer(401)])
+    thread = threading.Thread(target=peer.serve_forever, daemon=True); thread.start()
+    try:
+        client = _auth_client(tmp_path, peer, attempts=3)
+        try:
+            with pytest.raises(directsdk.ClaudeAPIError) as exc_info:
+                client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+            assert exc_info.value.status_code == 401
+            assert 'OAuth access token has been revoked.' in str(exc_info.value)
+            assert 'native retries denied: 1' in str(exc_info.value)  # only the third attempt was denied
+            # The retry's error alone, parsed to its message, not both bodies' raw JSON.
+            assert str(exc_info.value).count('OAuth access token has been revoked.') == 1
+            assert '"authentication_error"' not in str(exc_info.value)
+        finally:
+            client.close()
+        assert not peer.answers
+    finally:
+        peer.shutdown(); thread.join(timeout=3); peer.server_close()
+
+
+def test_a_401_that_is_not_an_auth_error_stays_denied(tmp_path):
+    """Only an authentication_error body buys the retry: any other shape (rate limit, invalid
+    request) keeps the old denial, so a retried failure of that kind still ends the call."""
+    peer = ScriptedPeer([_auth_answer(401, err_type='invalid_request_error', message='custom'),
+                        _sse_answer()])
+    thread = threading.Thread(target=peer.serve_forever, daemon=True); thread.start()
+    try:
+        client = _auth_client(tmp_path, peer, attempts=3)
+        try:
+            with pytest.raises(directsdk.ClaudeAPIError) as exc_info:
+                client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+            assert exc_info.value.status_code == 401
+            assert 'native retries denied: 1' in str(exc_info.value)
+        finally:
+            client.close()
+        assert peer.answers  # the retry was denied locally and never reached the peer
+    finally:
+        peer.shutdown(); thread.join(timeout=3); peer.server_close()
 @pytest.mark.parametrize('details, refusal', [
     ({'category': 'cyber', 'explanation': 'The request was declined.'}, 'The request was declined.'),
     ({'category': 'cyber', 'explanation': None}, 'provider refusal category: cyber'),
@@ -122,6 +279,46 @@ def test_contentless_refusal_is_a_terminal_content_filter(tmp_path, details, ref
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
+@pytest.mark.parametrize('text', ['', 'done'])
+def test_a_thinking_only_turn_reaches_hermes_without_reasoning(tmp_path, text):
+    """With summarized display, a turn of thinking alone would reach Hermes as a reasoning-only `stop`, which Hermes
+    promotes to the final answer, ending the tool loop mid-task. It arrives with no reasoning, so Hermes' empty-response
+    recovery nudges the model on; the signed thinking still replays. A turn with text keeps its reasoning."""
+    usage = {'input_tokens':0, 'output_tokens':0, 'cache_read_input_tokens':0, 'cache_creation_input_tokens':0}
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
+            events = [
+                {'type':'message_start','message':{'id':'first','role':'assistant','model':'sonnet','content':[], 'usage':usage}},
+                {'type':'content_block_start','index':0,'content_block':{'type':'thinking','thinking':'','signature':''}},
+                {'type':'content_block_delta','index':0,'delta':{'type':'thinking_delta','thinking':'I will run the next command.'}},
+                {'type':'content_block_delta','index':0,'delta':{'type':'signature_delta','signature':'signed-test'}},
+                {'type':'content_block_stop','index':0},
+                *([{'type':'content_block_start','index':1,'content_block':{'type':'text','text':''}},
+                   {'type':'content_block_delta','index':1,'delta':{'type':'text_delta','text':text}},
+                   {'type':'content_block_stop','index':1}] if text else []),
+                {'type':'message_delta','delta':{'stop_reason':'end_turn'},'usage':usage},
+                {'type':'message_stop'},
+            ]
+            self.wfile.write(''.join('data: '+json.dumps(e)+'\n\n' for e in events).encode())
+    peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
+    thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
+    native=tmp_path/'native.py'; native.write_text(NATIVE)
+    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    try:
+        result=client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}])
+        message=result.choices[0].message
+        assert result.choices[0].finish_reason=='stop' and message.tool_calls is None
+        assert message.reasoning_content==('I will run the next command.' if text else None)
+        assert message.content==(text or None)
+        signed=message.reasoning_details[0]['messages'][0]['content'][0]
+        assert signed['type']=='thinking' and signed['signature']=='signed-test'  # the native turn still replays
+    finally:
+        client.close(); peer.shutdown(); thread.join(); peer.server_close()
+
+
 def _hermes_reply(response):
     """What Hermes shows the user for a content_filter response: core's own refusal handler, no fallback configured."""
     from types import SimpleNamespace
@@ -133,7 +330,7 @@ def _hermes_reply(response):
         api_mode='chat_completions', provider='claude-subscription-directsdk', model='sonnet', log_prefix='',
         thinking_callback=None, _get_transport=lambda: get_transport('chat_completions'),
         _extract_reasoning=lambda message: getattr(message, 'reasoning', None),
-        _invoke_api_request_error_hook=noop, _has_pending_fallback=lambda: False, _try_activate_fallback=lambda: False,
+        _invoke_api_request_error_hook=noop, _has_pending_fallback=lambda: False, _try_activate_fallback=lambda **k: False,
         _buffer_diagnostic_status=noop, _flush_status_buffer=noop, _emit_diagnostic_status=noop,
         _cleanup_task_resources=noop, _persist_session=noop)
     verdict = handle_content_policy_refusal(
@@ -148,7 +345,11 @@ def _hermes_stream_response(chunks):
     """Assemble streamed chunks the way Hermes' chat-completions stream loop does (its tool-call accumulator,
     delta.refusal collection and _finish_chat_stream), so the test reads what core would act on."""
     from types import SimpleNamespace
-    from agent.chat_completion_helpers import _StreamingCall, _ToolCallAccumulator
+    from agent.chat_completion_helpers import _StreamingCall
+    try:  # core moved the accumulator into its own module (hermes-agent 208fd6e)
+        from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
+    except ImportError:
+        from agent.chat_completion_helpers import _ToolCallAccumulator
     content, refusal, finish, acc = [], [], None, _ToolCallAccumulator()
     for chunk in chunks:
         choice = chunk.choices[0]
@@ -224,12 +425,12 @@ def test_refusal_after_a_tool_call_reaches_the_user(tmp_path, stream, details, r
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
-def test_empty_tool_input_completes_the_capture(tmp_path):
+def test_empty_tool_input_completes_the_capture(tmp_path, upstream_env):
     """A no-argument tool call streams an empty input_json_delta; the capture must still complete."""
     calls = []
     usage = {'input_tokens':0, 'output_tokens':0, 'cache_read_input_tokens':0, 'cache_creation_input_tokens':0}
     class Peer(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, format, *args): pass
         def do_POST(self):
             calls.append(self.path)
             self.rfile.read(int(self.headers['Content-Length']))
@@ -247,7 +448,7 @@ def test_empty_tool_input_completes_the_capture(tmp_path):
     thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
     native=tmp_path/'native.py'; native.write_text(NATIVE)
     tools=[{'type':'function','function':{'name':'list_things','description':'list','parameters':{'type':'object','properties':{}}}}]
-    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    client=directsdk.Client(command=[sys.executable,str(native)],env=upstream_env(f'http://127.0.0.1:{peer.server_port}'))
     try:
         result=client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}],tools=tools)
         assert len(calls)==1
@@ -259,10 +460,10 @@ def test_empty_tool_input_completes_the_capture(tmp_path):
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
-def test_cancel_closes_the_active_upstream_socket(tmp_path, monkeypatch):
+def test_cancel_closes_the_active_upstream_socket(tmp_path, upstream_env, monkeypatch):
     entered, disconnected = threading.Event(), threading.Event()
     class Peer(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, format, *args): pass
         def do_POST(self):
             self.rfile.read(int(self.headers['Content-Length']))
             entered.set()
@@ -277,7 +478,7 @@ def test_cancel_closes_the_active_upstream_socket(tmp_path, monkeypatch):
     thread.start()
     native = tmp_path / 'native.py'
     native.write_text(NATIVE)
-    client = directsdk.Client(command=[sys.executable, str(native)], env={'PATH':os.defpath, 'HOME':str(tmp_path), 'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    client = directsdk.Client(command=[sys.executable, str(native)], env=upstream_env(f'http://127.0.0.1:{peer.server_port}'))
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(client.create, model='sonnet', messages=[{'role':'user', 'content':'fixture'}])
@@ -341,10 +542,10 @@ def test_upstream_closed_never_passes_a_socket_that_is_still_open():
         watcher.join(5)
 
 
-def test_incomplete_upstream_error_names_the_first_attempt(tmp_path):
+def test_incomplete_upstream_error_names_the_first_attempt(tmp_path, upstream_env):
     """Native's retries are denied with ADMISSION_CONSUMED; the raised error must carry the first attempt's status."""
     class Peer(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, format, *args): pass
         def do_POST(self):
             self.rfile.read(int(self.headers['Content-Length']))
             body=b'{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213000 tokens > 200000 maximum"}}'
@@ -352,7 +553,7 @@ def test_incomplete_upstream_error_names_the_first_attempt(tmp_path):
     peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
     thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
     native=tmp_path/'native.py'; native.write_text(NATIVE)
-    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    client=directsdk.Client(command=[sys.executable,str(native)],env=upstream_env(f'http://127.0.0.1:{peer.server_port}'))
     try:
         with pytest.raises(RuntimeError, match=r'status 529, capture incomplete.*upstream said: prompt is too long: 213000 tokens'):
             client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}])
@@ -360,8 +561,98 @@ def test_incomplete_upstream_error_names_the_first_attempt(tmp_path):
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
+@pytest.mark.parametrize('mode', ['malformed', 'unavailable'])
+def test_proxy_runtime_boundaries(tmp_path, monkeypatch, mode):
+    captured = tmp_path / 'child.json'
+    calls = []
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, format, *args): pass
+        def do_POST(self):
+            calls.append(self.headers.get('Authorization'))
+            self.rfile.read(int(self.headers['Content-Length']))
+            body = b'data: not-json\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+    url = f'http://127.0.0.1:{peer.server_port}'
+    thread = threading.Thread(target=peer.serve_forever, daemon=True)
+    if mode == 'unavailable':
+        peer.server_close()
+    else:
+        thread.start()
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'CLAUDE_CODE_OAUTH_TOKEN': 'fixture-subscription',
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL': url,
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY': 'fixture-proxy-key',
+           'CHILD_RECEIPT': str(captured), 'EXPECTED_UPSTREAM': url}
+    # Preserve the Windows runtime variables before replacing the inherited environment.
+    # Without SYSTEMROOT the child cannot open the fixture socket.
+    env.update({k: v for k, v in os.environ.items() if k.upper() in directsdk._WINDOWS_ESSENTIALS})
+    native = tmp_path / 'native.py'
+    native.write_text(NATIVE)
+    monkeypatch.setattr(os, 'environ', dict(env))
+    client = directsdk.Client(command=[sys.executable, str(native)])
+    try:
+        with pytest.raises(RuntimeError):
+            client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+        assert os.environ == env
+        assert all(json.loads(captured.read_text()).values())
+        assert calls == ([] if mode == 'unavailable' else ['Bearer fixture-proxy-key'])
+    finally:
+        client.close()
+        if mode != 'unavailable':
+            peer.shutdown(); thread.join(); peer.server_close()
+
+
+@pytest.mark.parametrize('conflict', [None, 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'])
+def test_proxy_invalid_inherited_environment_refuses_before_spawn(tmp_path, monkeypatch, conflict):
+    marker = tmp_path / 'spawned'
+    native = tmp_path / 'native.py'
+    native.write_text('from pathlib import Path\nPath(' + repr(str(marker)) + ').touch()\n')
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path),
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL': 'http://localhost:8080',
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY': 'fixture-proxy-key'}
+    if conflict:
+        env[conflict] = 'fixture-conflict'
+    else:
+        env['CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY'] = ''
+    monkeypatch.setattr(os, 'environ', dict(env))
+    client = directsdk.Client(command=[sys.executable, str(native)])
+    try:
+        with pytest.raises(ValueError):
+            client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+        assert not marker.exists()
+        assert os.environ == env
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize('credential', ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_FOUNDRY_API_KEY'])
+def test_proxy_mode_drops_inherited_api_credentials_and_sends_the_proxy_key(tmp_path, monkeypatch, credential):
+    """Upstream drops inherited API credentials from every child; proxy mode then sets its own key."""
+    seen = tmp_path / 'env.json'
+    native = tmp_path / 'native.py'
+    native.write_text('import json, os\nopen(' + repr(str(seen)) + ', "w").write(json.dumps(dict(os.environ)))\n')
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), credential: 'fixture-inherited',
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL': 'http://localhost:8080',
+           'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY': 'fixture-proxy-key'}
+    monkeypatch.setattr(os, 'environ', dict(env))
+    client = directsdk.Client(command=[sys.executable, str(native)])
+    try:
+        with pytest.raises(Exception):
+            client.create(model='sonnet', messages=[{'role':'user','content':'fixture'}])
+    finally:
+        client.close()
+    child = json.loads(seen.read_text())
+    assert child['ANTHROPIC_AUTH_TOKEN'] == 'fixture-proxy-key'
+    assert 'fixture-inherited' not in child.values()
+
+
 @pytest.mark.parametrize('status', [429, 401, 400, 500, 529, 200])
-def test_incomplete_upstream_error_carries_the_first_status(tmp_path, status):
+def test_incomplete_upstream_error_carries_the_first_status(tmp_path, upstream_env, status):
     """Hermes routes on status_code: the first attempt's real HTTP status, none for a 200 cut short."""
     class Peer(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -377,7 +668,7 @@ def test_incomplete_upstream_error_carries_the_first_status(tmp_path, status):
     peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
     thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
     native=tmp_path/'native.py'; native.write_text(NATIVE)
-    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{peer.server_port}'})
+    client=directsdk.Client(command=[sys.executable,str(native)],env=upstream_env(f'http://127.0.0.1:{peer.server_port}'))
     try:
         with pytest.raises(RuntimeError, match=rf'^Incomplete upstream response \(first upstream attempt: status {status}, capture incomplete') as raised:
             client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}])
@@ -386,10 +677,89 @@ def test_incomplete_upstream_error_carries_the_first_status(tmp_path, status):
         client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
-def test_invalid_stream_json_error_names_the_offending_line(tmp_path):
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('reset', [False, True], ids=['eof', 'reset'])
+@pytest.mark.parametrize('headers, expected_id', [
+    ([('request-id', 'req_fixture_01')], 'req_fixture_01'),
+    ([('x-request-id', 'req_fixture-02')], 'req_fixture-02'),
+    ([('request-id', 'req_first'), ('x-request-id', 'req_second')], 'req_first'),
+    ([], None),
+    ([('request-id', 'req_unsafe value')], None),
+    ([('request-id', 'req_' + 'a' * 125)], None),
+])
+def test_incomplete_stream_preserves_only_a_safe_request_id(tmp_path, monkeypatch, streaming, reset, headers, expected_id):
+    """A 200 stream that ends before message_stop keeps its ID without logging other request/response data."""
+    import socket, struct
+    import admission
+    partial_seen = threading.Event()
+    feed = admission.Capture.feed
+    def observe_partial(capture, chunk):
+        feed(capture, chunk)
+        if any(b.get('text') == 'fixture-private-response' for b in (capture.message or {}).get('content', [])):
+            partial_seen.set()
+    monkeypatch.setattr(admission.Capture, 'feed', observe_partial)
+    calls = []
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            calls.append(self.headers.get('Authorization'))
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Set-Cookie', 'fixture-private-cookie')
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            start = {'type': 'message_start', 'message': {'id': 'partial', 'role': 'assistant', 'content': []}}
+            block = {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}
+            text = {'type': 'content_block_delta', 'index': 0,
+                    'delta': {'type': 'text_delta', 'text': 'fixture-private-response'}}
+            self.wfile.write(''.join('data: ' + json.dumps(e) + '\n\n' for e in (start, block, text)).encode())
+            self.wfile.flush()
+            if reset:
+                # Wait until the relay read the headers and partial SSE before resetting the real socket.
+                if partial_seen.wait(5):
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    self.connection.close()
+            # No message_stop, whether the connection ends with EOF or a TCP reset.
+    peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+    thread = threading.Thread(target=peer.serve_forever, daemon=True); thread.start()
+    native = tmp_path / 'native.py'
+    native.write_text(NATIVE.replace("'Content-Type':'application/json'",
+                                    "'Content-Type':'application/json','Authorization':'Bearer fixture-private-token'"))
+    client = directsdk.Client(command=[sys.executable, str(native)],
+                             env={'PATH': os.defpath, 'HOME': str(tmp_path),
+                                  'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{peer.server_port}'})
+    try:
+        with pytest.raises(directsdk.ClaudeAPIError, match=r'status 200, capture incomplete') as raised:
+            result = client.create(model='sonnet', messages=[{'role': 'user', 'content': 'fixture-private-prompt'}],
+                                   stream=streaming)
+            if streaming:
+                list(result)
+        error = raised.value
+        assert partial_seen.is_set()
+        if reset:
+            assert 'relay failure ConnectionResetError' in str(error)
+        else:
+            assert 'relay failure' not in str(error)  # Valid partial SSE, not a parser error.
+        assert error.status_code is None  # The local denied retry must not become the upstream's status.
+        assert calls == ['Bearer fixture-private-token']  # Recovery still cannot issue a second upstream call.
+        if expected_id:
+            assert f'request_id={expected_id}' in str(error)
+        else:
+            assert 'request_id=' not in str(error)
+        assert error.request_id == expected_id
+        for private in ('fixture-private-prompt', 'fixture-private-response', 'fixture-private-token',
+                        'fixture-private-cookie', 'req_unsafe value', 'req_' + 'a' * 125):
+            assert private not in str(error)
+    finally:
+        client.close(); peer.shutdown(); thread.join(); peer.server_close()
+
+
+def test_invalid_stream_json_error_names_the_offending_line(tmp_path, upstream_env):
     """A native that prints a non-JSON stdout line (a shim banner) fails with that line in the error, not a bare label."""
     native=tmp_path/'native.py'; native.write_text("import sys\nprint('mise WARN tool not activated')\nsys.exit(0)\n")
-    client=directsdk.Client(command=[sys.executable,str(native)],env={'PATH':os.defpath,'HOME':str(tmp_path),'ANTHROPIC_BASE_URL':'http://127.0.0.1:9'})
+    client=directsdk.Client(command=[sys.executable,str(native)],env=upstream_env('http://127.0.0.1:9'))
     try:
         with pytest.raises(RuntimeError, match=r"Invalid native stream-json output: 'mise WARN tool not activated"):
             client.create(model='sonnet',messages=[{'role':'user','content':'fixture'}])
