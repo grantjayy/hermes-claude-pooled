@@ -5,7 +5,7 @@ This repository forks the `claude-subscription-directsdk` directory in [NousRese
 ## Runtime differences
 
 - **Subscription proxy.** When the dedicated URL and key are set, the relay sends the proxy bearer to a loopback CLIProxyAPI endpoint. CLIProxyAPI owns upstream authentication and account selection. The relay does not forward the local OAuth token or `x-api-key` to that endpoint.
-- **Account checks.** Proxy mode skips local and pooled logins, `/usage` probes, and extra-usage checks because those checks cannot describe the selected account. It bypasses organization gateway and CONNECT proxy settings. Setup and the picker do not verify account entitlement.
+- **Account checks.** Proxy mode skips local and pooled logins, `/usage` probes, and extra-usage checks because those checks cannot describe the selected account. It bypasses organization gateway and CONNECT proxy settings. Setup and the picker do not verify account entitlement. Model pickers treat the proxy key as the profile's login, and a login the proxy refuses points at the proxy configuration, not a Claude sign-in.
 - **Native process diagnostics.** The plugin drains bounded Claude Code stderr during requests and summarizes native exit details on failures. It also logs response shape for empty completions without logging the completion text. This helps distinguish a stalled, incomplete, or failed native turn from an upstream API error.
 - **Thinking after compaction.** When Hermes rewrites history, adaptive-thinking requests ask the API to drop thinking blocks bound to the old history. The plugin sends the required beta and records the reported drops.
 

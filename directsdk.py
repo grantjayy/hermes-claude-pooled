@@ -32,19 +32,19 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, PROXY_AUTH_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
+        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, PROXY_AUTH_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
+        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -1248,7 +1248,7 @@ class Client:
                 # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
                 resolved = resolve_claude(self.command, env)
                 if resolved is None:
-                    raise ClaudeCodeMissing(INSTALL_HINT)
+                    raise ClaudeCodeMissing(missing_hint(self.command, env))
                 # Private proxy mode never uses a pooled login, so a pooled Console key bills nothing there.
                 if self._rejected_console_key and proxy_key is None:
                     raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
@@ -1526,7 +1526,17 @@ class Client:
                         if not crashed:
                             stderr.thread.join(timeout=1)
                             crashed = f' (native stderr tail: {stderr.tail()})' if stderr.tail() else ''
-                        raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login})' + crashed)
+                        # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
+                        # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
+                        # Private proxy mode uses no local login, so it neither probes the pool nor names a Claude sign-in.
+                        if (proxy_key is None and self._login and pool_has_another_login(self._login)
+                                and login_confirmed_signed_in(resolved, env)):
+                            raise ClaudeAPIError(
+                                f'Native authentication error (login verified signed in; native: {native_error}; '
+                                f'cli: {resolved[0]}; login: {login})' + crashed, 401)
+                        hint = (PROXY_AUTH_HINT if proxy_key is not None
+                                else logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'), pooled=bool(self._login)))
+                        raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login})' + crashed, hint)
                     native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
                     if native_error_code == 'rate_limit' and rejected_reset is not None:
                         raise ClaudeAPIError('Native API error: ' + native_error + crashed, native_status,

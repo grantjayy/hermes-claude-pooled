@@ -17,7 +17,7 @@ This Hermes Agent plugin runs Claude Code on a Claude subscription. Hermes still
 
 ## Install
 
-1. Install Claude Code with `npm install -g @anthropic-ai/claude-code`.
+1. Install Claude Code with its native installer, `curl -fsSL https://claude.ai/install.sh | bash` (Windows PowerShell: `irm https://claude.ai/install.ps1 | iex`).
 2. Install the fork with `hermes plugins install grantjayy/hermes-claude-pooled`. The plugin and provider ID both remain `claude-subscription-directsdk-experimental`.
 3. Set `CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL` and `CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY` in the environment that launches Hermes. See [Configuration](#configuration).
 4. Run `hermes model` and select **Claude Code (subscription)**, or choose the provider in your YAML configuration.

@@ -264,6 +264,23 @@ def test_proxy_setup_does_not_offer_direct_login_or_claim_entitlement(profile, t
     assert profile.discover_models(command=command, env=env) is None
 
 
+def test_proxy_setup_never_offers_a_claude_sign_in_when_its_probe_env_is_refused(profile, tmp_path, monkeypatch):
+    """Private fork: the proxy key is the login, so a refused probe env names the reason and offers no
+    `claude auth login` (Hermes would run it and sign in a login proxy mode never uses)."""
+    setup = profile.setup_status.__func__.__globals__["_directsdk_setup"]
+
+    def refused(routed, proxy_key):
+        raise setup.ClaudeCodeLoggedOut("fixture refusal")
+
+    monkeypatch.setattr(setup, "_proxy_child_env", refused)
+    command, env = _cli(tmp_path, {**PRO, "models": PINNED_PICKER})
+    env.update({"CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL": "http://localhost:8080",
+                "CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY": "fixture-proxy-key"})
+    status = profile.setup_status(command=command, env=env)
+    assert status["detail"] == "fixture refusal" and status["logged_in"] is False
+    assert status["login_command"] is None
+
+
 def test_proxy_setup_failure_uses_safe_auth_detail(profile, tmp_path):
     command, env = _cli(tmp_path, {**PRO, "models": PINNED_PICKER})
     env.update({"CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL": "http://localhost:8080",

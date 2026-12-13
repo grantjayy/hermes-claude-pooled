@@ -175,8 +175,10 @@ def test_native_error_then_exit_without_a_result_names_exit_code_and_stderr(tmp_
     assert str(error).endswith(tail)
     head = str(error)[:-len(tail)]
     if expected is directsdk.ClaudeCodeLoggedOut:
-        # Upstream names the CLI and the login directory it tried (#47).
-        assert re.fullmatch(re.escape(prefix[:-1] + '; cli: ') + r'.+; login: .+\.claude\)', head)
+        # Upstream names the sign-in, the CLI and the login directory it tried (#47).
+        assert re.fullmatch(re.escape(LOGGED_OUT_HINT) + r' Sign in with .+'
+                            + re.escape(prefix[len(LOGGED_OUT_HINT):-1] + '; cli: ') + r'.+; login: .+\.claude\)',
+                            head, re.S)
     else:
         assert head == prefix
     assert error.status_code == directsdk.NATIVE_ERROR_STATUS[code]
