@@ -136,6 +136,20 @@ def test_a_fresh_process_under_stop_asks_claude_code_before_the_first_turn(nativ
     assert native.spawns() == (0 if refused else 2) and len(probes) == 1
 
 
+@pytest.mark.parametrize("mode", ["stop", "ask"])
+def test_proxy_mode_never_asks_the_local_login_about_extra_usage(native, monkeypatch, mode):
+    # Private proxy mode: the proxy picks the account per request, so the local login's get_usage describes an
+    # unrelated account. Under stop/ask the request is sent without that probe (or #841's retry), even when the
+    # local answer would refuse.
+    _settings(extra_usage=mode)
+    probes = _usage_probe(monkeypatch, _answer({"extra_usage": {"is_enabled": True}, "limits": [
+        {"kind": "session", "percent": 100, "resets_at": "2030-01-01T00:00:00Z"}]}))
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY", "fixture-proxy-key")
+    assert native().choices[0].message.content == "hello\n"
+    assert native.spawns() == 1 and probes == []
+
+
 @pytest.mark.parametrize("logged_in", [False, None], ids=["signed-out", "status-unknown"])
 def test_a_missing_login_under_stop_is_a_sign_in_not_used_up_usage(native, monkeypatch, logged_in):
     # #835: Claude Code answers get_usage without plan limits when it has no login. That is no extra-usage
