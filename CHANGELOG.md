@@ -7,6 +7,12 @@
 - After Hermes compacts a conversation, the turns it keeps no longer replay signed thinking against the rewritten history. Claude 5.5 models, Fable and Mythos 5.2 bind each thinking block to the system prompt, tools and messages before it. With the API default, that stale reasoning either reached the model unchanged or failed the request with `The block is bound to a different conversation`, and the relay refused Claude Code's strip-and-retry, so every later turn of the session failed. Adaptive-thinking requests now send `thinking.block_binding.prefix_mismatch_behavior: drop_block`, and the relay logs each drop (`API dropped N replayed thinking block(s)`).
 - Requests that reach Anthropic without a proxy in between (a Claude login on the host) no longer fail with `400 thinking.adaptive.block_binding: Extra inputs are not permitted`. The API accepts that field only with the `thinking-binding-controls-2026-08-01` beta, and Claude Code sends that beta only to a first-party base URL, never to the plugin's relay. Turns that ask for adaptive thinking now pass the beta to Claude Code through `ANTHROPIC_BETAS`, after any betas the host already sets.
 
+## [0.5.7] - 2026-12-21
+
+### Added
+
+- Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them as Claude Code 2.1.354 did. Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting (`disabled` or `between_tools`), so a reasoning-off request (title generation, `/reasoning none`) omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned for anyone who keeps them.
+
 ## [0.5.6] - 2026-12-18
 
 ### Fixed

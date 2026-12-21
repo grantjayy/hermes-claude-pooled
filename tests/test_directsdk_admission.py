@@ -332,7 +332,8 @@ def _hermes_reply(response):
         _extract_reasoning=lambda message: getattr(message, 'reasoning', None),
         _invoke_api_request_error_hook=noop, _has_pending_fallback=lambda: False, _try_activate_fallback=lambda **k: False,
         _buffer_diagnostic_status=noop, _flush_status_buffer=noop, _emit_diagnostic_status=noop,
-        _cleanup_task_resources=noop, _persist_session=noop)
+        _cleanup_task_resources=noop, _persist_session=noop,
+        _pre_turn_history=None, _current_turn_staged=None, _current_turn_message_uid=None)
     verdict = handle_content_policy_refusal(
         agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
         active_system_prompt=None, conversation_history=None, api_call_count=1, effective_task_id=None, turn_id=None,
@@ -612,7 +613,7 @@ def test_proxy_invalid_inherited_environment_refuses_before_spawn(tmp_path, monk
     marker = tmp_path / 'spawned'
     native = tmp_path / 'native.py'
     native.write_text('from pathlib import Path\nPath(' + repr(str(marker)) + ').touch()\n')
-    env = {'PATH': os.defpath, 'HOME': str(tmp_path),
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path),
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL': 'http://localhost:8080',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY': 'fixture-proxy-key'}
     if conflict:
@@ -639,6 +640,8 @@ def test_proxy_mode_drops_inherited_api_credentials_and_sends_the_proxy_key(tmp_
     env = {'PATH': os.defpath, 'HOME': str(tmp_path), credential: 'fixture-inherited',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL': 'http://localhost:8080',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY': 'fixture-proxy-key'}
+    # Windows cannot start the child without its runtime variables (SYSTEMROOT) or find a home without USERPROFILE.
+    env.update({k: v for k, v in os.environ.items() if k.upper() in directsdk._WINDOWS_ESSENTIALS})
     monkeypatch.setattr(os, 'environ', dict(env))
     client = directsdk.Client(command=[sys.executable, str(native)])
     try:

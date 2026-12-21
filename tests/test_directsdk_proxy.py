@@ -213,7 +213,7 @@ def test_invalid_proxy_rejected_before_public_entrypoint_opens_relay(tmp_path, m
     marker = tmp_path / 'spawned'
     native = tmp_path / 'native.py'
     native.write_text('from pathlib import Path\nPath(' + repr(str(marker)) + ').touch()\n')
-    env = {'PATH': os.defpath, 'HOME': str(tmp_path)}
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path)}
     if url is not None:
         env['CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL'] = url
     if key is not None:
