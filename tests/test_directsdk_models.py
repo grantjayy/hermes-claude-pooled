@@ -97,7 +97,7 @@ def test_5_6_never_receives_a_thinking_off_setting():
                   'sonnet', 'sonnet-5-6', 'sonnet-5.6', 'claude-sonnet-5-6', 'claude-sonnet-5-6[1m]'):
         assert 'thinking' not in body(route, {'enabled': False}), route
         assert 'context_management' not in body(route, {'enabled': False}), route
-        assert body(route, {'enabled': True, 'effort': 'medium'})['thinking'] == {'type': 'adaptive', 'display': 'summarized'}, route
+        assert body(route, {'enabled': True, 'effort': 'medium'})['thinking'] == {'type': 'adaptive', 'display': 'summarized', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}, route
 
 
 def test_haiku_5_5_never_receives_the_thinking_disable():
