@@ -10,7 +10,7 @@ The relay connects directly to the configured loopback proxy. It does not use `H
 
 Proxy mode does not use `CLAUDE_CODE_OAUTH_TOKEN`, a profile's Claude login directory, or the Hermes credential pool for this provider. It also skips `extra_usage` checks and ignores `upstream_url`, `upstream_proxy`, and `upstream_ca_file`. `/usage` reports that it cannot show the selected account's limits and sends no usage request. A malformed proxy configuration reports the same configuration error as a turn.
 
-The picker lists models from a CLI handshake, not models verified for a specific pooled account. Setup reports CLI readiness, not a proxy health check. The plugin limits what native sends to the relay, but does not control how many upstream retries the proxy makes.
+The picker lists the pinned catalog, not models verified for a specific pooled account. Proxy mode skips the CLI handshake that lists an account's models and records Claude Code's model facts. Setup reports CLI readiness, not a proxy health check. The plugin limits what native sends to the relay, but does not control how many upstream retries the proxy makes.
 
 ### Direct mode
 
@@ -43,7 +43,7 @@ A request-scoped loopback relay admits the first Messages request. It blocks dup
 
 Signed thinking is bound to the history that came before it. If compaction changes that history, the provider asks the API to drop affected thinking blocks instead of failing the turn. It sends the required API beta with adaptive-thinking requests.
 
-For routes pinned to one million tokens, the plugin appends `[1m]` when spawning Claude Code. Unpinned routes stay at 200,000 tokens. The model picker includes the account's available models without revealing access-gated entries to other accounts.
+For routes pinned to one million tokens, the plugin appends `[1m]` when spawning Claude Code. An unpinned model of a family whose newest pinned model is 1M, and at least as new, runs at 1M as `<id>[1m]` and at 200,000 tokens as the plain id. Other unpinned routes stay at 200,000 tokens. The model picker includes the account's available models without revealing access-gated entries to other accounts.
 
 Claude Code places the prompt cache markers. Delegated turns use the short cache tier unless the operator overrides it. The plugin forwards the cache tier counters Anthropic actually reports. Native list-price estimates do not establish subscription charges.
 

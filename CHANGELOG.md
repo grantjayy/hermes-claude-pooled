@@ -7,6 +7,25 @@
 - After Hermes compacts a conversation, the turns it keeps no longer replay signed thinking against the rewritten history. Claude 5.5 models, Fable and Mythos 5.2 bind each thinking block to the system prompt, tools and messages before it. With the API default, that stale reasoning either reached the model unchanged or failed the request with `The block is bound to a different conversation`, and the relay refused Claude Code's strip-and-retry, so every later turn of the session failed. Adaptive-thinking requests now send `thinking.block_binding.prefix_mismatch_behavior: drop_block`, and the relay logs each drop (`API dropped N replayed thinking block(s)`).
 - Requests that reach Anthropic without a proxy in between (a Claude login on the host) no longer fail with `400 thinking.adaptive.block_binding: Extra inputs are not permitted`. The API accepts that field only with the `thinking-binding-controls-2026-08-01` beta, and Claude Code sends that beta only to a first-party base URL, never to the plugin's relay. Turns that ask for adaptive thinking now pass the beta to Claude Code through `ANTHROPIC_BETAS`, after any betas the host already sets.
 
+## [0.5.10] - 2026-12-22
+
+### Added
+
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, is offered twice in the model list, its `[1m]` row (1M route, window and capabilities) and its plain 200K row, and a family alias resolving to it runs at 1M; all from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. If the API refuses the 1M window for such a model, the user sees the API's own error and picks the plain row; a plugin pin fixes the exception for everyone.
+
+## [0.5.9] - 2026-12-22
+
+### Fixed
+
+- The 0.5.8 Claude Code update could leave Claude Code unable to start. For an npm copy under a global prefix the user owns, the plugin ran `npm install --global --prefix <P> @anthropic-ai/claude-code@<newest>`; npm 12 (the npm Hermes bundles) blocks install scripts by default, so Claude Code's postinstall, which downloads the native binary, never ran and `claude` answered every call with "claude native binary not installed". The update recorded `unverified` and logged no error. Now npm gets `--allow-scripts=@anthropic-ai/claude-code` (npm 10.9 accepts it and installs as before); after any update the binary must answer `--version`, else the package's own `install.cjs` runs once with the node npm uses; still broken is `failed`, logged with a pasteable repair command (quoted for the platform). A plugin version is now marked done only on a verified outcome (updated, current, or a layout the plugin leaves alone); an offline registry, a failed or interrupted install or a binary that still does not start is retried after a backoff (6 h, doubling per consecutive failure, capped at a day), never on every start. There is no install when the installed copy is already the newest version.
+
+## [0.5.8] - 2026-12-22
+
+### Added
+
+- The installed Claude Code now decides which models exist. The plugin records what Claude Code itself says about its models (its zero-inference `initialize` answer, per installed binary), and the `opus`, `sonnet`, `haiku` and `fable` aliases (never onto an organization-gated model) and effort levels follow it, as do thinking-off and adaptive-thinking support for models the plugin does not pin (for pinned ones its own policy wins). A new model therefore works after `claude update` and a Hermes restart, and an older Claude Code never receives a model it predates (on Claude Code 2.1.346 `opus` is Opus 5.5 again, not 5.6). A process reads the answer once, when it loads the plugin, and keeps it for its life, so its context window, `/model` and every request always agree. The pinned table is the fallback until Claude Code has answered, and still supplies each pinned model's 1M window; a model only Claude Code knows runs at its 200K default until it is pinned.
+- Updating the plugin updates Claude Code: the first time a process uses the provider under a new plugin version, Claude Code's own `claude update` runs once in the background. A copy `claude update` would miss is updated by npm only when it is npm's link into a global prefix you own; any other npm copy is left alone. An exported `DISABLE_AUTOUPDATER` skips it. A model refused because Claude Code is too old now says to run `claude update`.
+
 ## [0.5.7] - 2026-12-21
 
 ### Added

@@ -12,8 +12,15 @@ This Hermes Agent plugin runs Claude Code on a Claude subscription. Hermes still
 
 - Hermes Agent 0.21.4 or newer. This plugin does not require Hermes Agent Oren. Use a current Hermes release for credential-pool support in direct mode.
 - Python 3.10 or newer for the plugin. Hermes core dependencies in the test workflow require Python 3.14.
-- The official Claude Code executable. Minimum versions: Opus 5.6 and Sonnet 5.6 need 2.1.354, Opus 5.5 needs 2.1.280, Sonnet 5.5 needs 2.1.284, Haiku 5.5 needs 2.1.293, and Fable 5.2 needs 2.1.321. See [Claude Code model configuration](https://code.claude.com/docs/en/model-config) for model access and newer routes.
+- The official Claude Code executable. Minimum versions: Opus 5.6 and Sonnet 5.6 need 2.1.354, Opus 5.5 needs 2.1.280, Sonnet 5.5 needs 2.1.284, Haiku 5.5 needs 2.1.293, and Fable 5.2 needs 2.1.321. See [Claude Code model configuration](https://code.claude.com/docs/en/model-config) for model access and newer routes. An older CLI answers `400 Claude Code … does not support this model`; run `claude update`.
 - For proxy mode, a running CLIProxyAPI instance on loopback and a proxy access key. The plugin does not install or configure CLIProxyAPI.
+
+## Claude Code updates and new models
+
+- The installed Claude Code decides the `opus`, `sonnet`, `haiku`, and `fable` aliases, effort levels, and thinking support for models the plugin does not pin. In direct mode, the plugin reads this from Claude Code's `initialize` handshake, which sends no message. It stores the answer per binary in `<HERMES_HOME>/plugin-data/claude-subscription-directsdk/claude-code-models.json`. Each Hermes process reads it once at startup and keeps it, so a new model works after `claude update` and a Hermes restart.
+- Proxy mode never runs that handshake, because it needs a local login. A proxy-mode profile uses the pinned model table unless its Hermes home already holds an answer from direct mode.
+- A model the plugin has not pinned runs at 1M as `<id>[1m]` and at 200K as the plain id when its family's newest pinned model has a 1M window and it is at least that new. The direct-mode picker lists both rows. If the API refuses the 1M window, use the plain id. Other unpinned models stay at 200K.
+- The first time a Hermes process uses a new plugin version, the plugin runs `claude update` once in the background. Failed updates retry after a backoff. Export `DISABLE_AUTOUPDATER=1` in Hermes' environment to skip it.
 
 ## Install
 
