@@ -432,9 +432,11 @@ def test_proxy_mode_survives_the_internal_secret_scrub_when_the_key_is_a_provide
         assert name not in env, name
 
 
-def test_proxy_mode_never_runs_the_model_facts_handshake(tmp_path, monkeypatch):
+@pytest.mark.parametrize('proxied', [False, True])
+def test_proxy_mode_never_runs_the_model_facts_handshake(tmp_path, monkeypatch, proxied):
     """Proxy mode has no local login to ask. The request path's background model-facts refresh (installed_facts)
-    spawns no `auth status` and no `initialize` handshake and records nothing, so the pinned table serves."""
+    spawns no `auth status` and no `initialize` handshake and records nothing, so the pinned table serves. Without
+    the proxy pair the same refresh runs both and records the facts (the control: the refresh really starts)."""
     import time
     import directsdk_setup
     from test_cli_model_facts import HEAD, PICKER, _executable
@@ -445,13 +447,20 @@ def test_proxy_mode_never_runs_the_model_facts_handshake(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('PICKER', json.dumps(PICKER))
-    for name, value in _proxy_env(url='http://127.0.0.1:9', key='fixture-proxy-key').items():
-        monkeypatch.setenv(name, value)
+    if proxied:
+        for name, value in _proxy_env(url='http://127.0.0.1:9', key='fixture-proxy-key').items():
+            monkeypatch.setenv(name, value)
+    else:
+        for name in ('CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_URL', 'CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_KEY'):
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv('_CLAUDE_DIRECTSDK_NO_BACKGROUND', raising=False)
     directsdk_setup.installed_facts([str(native)])
     deadline = time.monotonic() + 60
     for thread in threading.enumerate():
         if thread.name == 'claude-directsdk-facts':
             thread.join(max(0, deadline - time.monotonic()))
-    assert not log.exists()
-    assert not (home / 'plugin-data' / 'claude-subscription-directsdk' / 'claude-code-models.json').exists()
+    facts = home / 'plugin-data' / 'claude-subscription-directsdk' / 'claude-code-models.json'
+    if proxied:
+        assert not log.exists() and not facts.exists()
+    else:
+        assert 'auth status' in log.read_text() and facts.exists()
