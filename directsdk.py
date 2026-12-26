@@ -304,8 +304,49 @@ def _normalize_history_tool_ids(frames):
             block[field] = mapping[tool_id]
 
 
+# `execute_code` answers with a JSON object. Hermes stores and shows that object, but Claude needs only what the script
+# printed: escaping every line break and quote cost 4-9% more tokens on real results.
+SCRIPT_TOOL = 'execute_code'
+SCRIPT_STATUS = f'[{SCRIPT_TOOL} {{'
+_SCRIPT_BOOKKEEPING = ('tool_calls_made', 'duration_seconds', 'stdout_bytes_captured', 'stdout_bytes_total', 'stdout_bytes_omitted')
+_SCRIPT_SUCCESS = {'status': 'success', 'exit_code': 0, 'stdout_truncated': False}
+_KERNEL_BOOKKEEPING = ('mode', 'remote', 'reused', 'execution_count')
+
+
+def script_text(content):
+    """A stored `execute_code` result as Claude reads it: the printed text, then one status line if anything but plain
+    success is left to say. Fields this function does not know are kept in that line.
+
+    A pure function of the stored text: the whole history is converted again on every request, and any other answer
+    for the same result would miss the prompt cache. Text that is not a result object (a saved oversized result, a
+    result with a host note appended) stays as stored. So does a result whose output contains the status mark: plain
+    text has no escaping, and Claude could not tell a printed status line from the real one."""
+    if not isinstance(content, str):
+        return content
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(result, dict) or not isinstance(result.get('output'), str) or SCRIPT_STATUS in result['output']:
+        return content
+    output = result.pop('output')
+    if isinstance(result.get('kernel'), dict):
+        result['kernel'] = {k: v for k, v in result['kernel'].items() if v and k not in _KERNEL_BOOKKEEPING}
+        if not result['kernel']:
+            del result['kernel']
+    status = {k: v for k, v in result.items()
+              if k not in _SCRIPT_BOOKKEEPING and not (k in _SCRIPT_SUCCESS and v == _SCRIPT_SUCCESS[k])}
+    if not status:
+        return output
+    if output and not output.endswith('\n'):
+        output += '\n'
+    return f'{output}[{SCRIPT_TOOL} {json.dumps(status, ensure_ascii=False)}]'
+
+
 def prepare_history(messages, names=None):
     system, frames = [], []
+    # Latest call by ID: other providers' histories reuse IDs such as call_1 in every turn.
+    called = {}
     for message in messages:
         role = message.get('role')
         if role in ('system', 'developer'):
@@ -316,6 +357,7 @@ def prepare_history(messages, names=None):
             system.append(message['content'])
             continue
         if role == 'assistant':
+            called.update((call['id'], call['function']['name']) for call in message.get('tool_calls') or [])
             details = message.get('reasoning_details') or []
             carriers = [d for d in details if isinstance(d, dict) and d.get('type') == CARRIER]
             if carriers:
@@ -344,8 +386,11 @@ def prepare_history(messages, names=None):
                 blocks.append({'type': 'tool_use', 'id': call['id'], 'name': name, 'input': call['input']})
         elif role == 'tool':
             role = 'user'
+            content = message.get('content')
+            if called.get(message['tool_call_id']) == SCRIPT_TOOL:
+                content = script_text(content)
             blocks = [{'type': 'tool_result', 'tool_use_id': message['tool_call_id'],
-                       'content': message.get('content') if isinstance(message.get('content'), str) else content_blocks(message.get('content'))}]
+                       'content': content if isinstance(content, str) else content_blocks(content)}]
             if message.get('is_error') is not None:
                 blocks[0]['is_error'] = bool(message['is_error'])
         elif role == 'user':
