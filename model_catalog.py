@@ -45,6 +45,11 @@ ALIASES = {
 # Haiku 4.5 rejects `thinking: {'type': 'adaptive'}` with a 400 upstream; its effort signal
 # still applies. Unknown routes keep adaptive so future models are not silently downgraded.
 NO_ADAPTIVE_THINKING = frozenset({'claude-haiku-4-5-20251001'})
+# Families that write most of their notes to the user between tool calls as ``thinking`` blocks ("progress
+# updates", https://platform.claude.com/docs/en/build-with-claude/thinking/progress-updates). Older ones write
+# ``text``. A family left out keeps the reasoning summary, with its notes hidden in it.
+PROGRESS_UPDATES = ('claude-fable-5', 'claude-mythos-5-1', 'claude-mythos-5-2', 'claude-opus-5-5', 'claude-opus-5-6',
+                    'claude-sonnet-5-5', 'claude-sonnet-5-6')
 
 
 def _route_base(base):
@@ -224,6 +229,10 @@ def supports_adaptive_thinking(model, facts=None):
     if row is not None:
         return row.get('adaptive') is True
     return canonical not in NO_ADAPTIVE_THINKING
+
+
+def writes_progress_updates(model, facts=None):
+    return isinstance(model, str) and _canonical(model, facts)[0].startswith(PROGRESS_UPDATES)
 
 
 EFFORT_ORDER = ('low', 'medium', 'high', 'xhigh', 'max')

@@ -29,22 +29,24 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking, writes_progress_updates
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, PROXY_AUTH_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wants_progress_updates)
 except ImportError:
     import concurrency
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking, writes_progress_updates
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, PROXY_AUTH_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, proxy_routing, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wants_progress_updates)
 
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,7 @@ def _request_id(value):
 
 CACHE_WRITE_TIERS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')
 THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
+PROGRESS_UPDATES_BETA = 'thinking-display-updates-2026-08-18'
 
 
 def cache_write_tiers(usage):
@@ -475,7 +478,10 @@ def request_body(kwargs, facts=None):
                 # that 400 is refused by the one-request admission, so every later turn fails.
                 # `drop_block` drops just the bound blocks. The spawn adds its beta (THINKING_BINDING_BETA);
                 # older adaptive routes (Opus 5, Sonnet 5) accept the field and never bind.
-                body['thinking'] = {'type': 'adaptive', 'display': 'summarized',
+                # `updates` leaves the reasoning empty and fills only Claude's notes to the user between tool calls;
+                # `summarized` fills both, with nothing to tell them apart, so the notes stay hidden as reasoning.
+                updates = writes_progress_updates(kwargs.get('model'), facts) and wants_progress_updates()
+                body['thinking'] = {'type': 'adaptive', 'display': 'updates' if updates else 'summarized',
                                     'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
             if effort:
                 body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
@@ -715,6 +721,26 @@ def _json_suffix(prefix):
             continue
         return head + filler + closers
     return None
+
+
+class _ShownText:
+    """The text Hermes shows for one reply. The stream and the final message build it with the same calls, so the
+    two match. A note is its own paragraph."""
+
+    def __init__(self):
+        self.text, self._after_note = '', False
+
+    def add(self, piece):
+        if piece:
+            if self._after_note:
+                piece, self._after_note = '\n\n' + piece, False
+            self.text += piece
+        return piece
+
+    def note(self, piece):
+        piece = ('\n\n' if self.text else '') + piece.strip()
+        self.text, self._after_note = self.text + piece, True
+        return piece
 
 
 class _ToolStream:
@@ -1318,10 +1344,12 @@ class Client:
                 (root / 'settings.json').write_text(json.dumps({'env': {'CLAUDE_CODE_EXTRA_BODY': body}}), encoding='utf-8')
                 (root / 'system.md').write_text(system, encoding='utf-8')
                 parsed = json.loads(body)
-                # The API refuses block_binding without its beta. Native adds the beta only for a
-                # thinking block it builds itself, and this request carries its own, so ask for it here.
-                if 'block_binding' in parsed.get('thinking', {}):
-                    env['ANTHROPIC_BETAS'] = ','.join(filter(None, (env.get('ANTHROPIC_BETAS'), THINKING_BINDING_BETA)))
+                # The API refuses block_binding and the `updates` display without their betas. Native adds a beta only
+                # for a thinking block it builds itself, and this request carries its own, so ask for them here.
+                notes_only = parsed.get('thinking', {}).get('display') == 'updates'
+                betas = [THINKING_BINDING_BETA] * ('block_binding' in parsed.get('thinking', {})) + [PROGRESS_UPDATES_BETA] * notes_only
+                if betas:
+                    env['ANTHROPIC_BETAS'] = ','.join(filter(None, (env.get('ANTHROPIC_BETAS'), *betas)))
                 if 'max_tokens' in parsed:
                     env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(parsed['max_tokens'])
                 # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
@@ -1440,7 +1468,8 @@ class Client:
                 send(None)
                 watch.stop()
                 phase = 'response'
-                assistants, results, stopped, emitted = [], [], False, ''
+                assistants, results, stopped = [], [], False
+                shown, notes, held = _ShownText(), [], ''
                 rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
@@ -1476,12 +1505,23 @@ class Client:
                         if native['type'] == 'message_stop':
                             stopped = True
                         delta = native.get('delta', {})
+                        if held and native['type'] in ('content_block_start', 'message_stop'):
+                            # Only text right before a tool call is a note. Anywhere else it is the API's filler on a
+                            # reply that was cut short.
+                            if (native.get('content_block') or {}).get('type') == 'tool_use':
+                                notes.append(held)
+                                yield self._chunk(kwargs['model'], {'content': shown.note(held)})
+                            else:
+                                yield self._chunk(kwargs['model'], {'reasoning_content': held})
+                            held = ''
                         tool_deltas = tool_stream.deltas(native)
                         if tool_deltas:
                             yield self._chunk(kwargs['model'], {'tool_calls': tool_deltas})
                         elif delta.get('type') == 'text_delta':
-                            emitted += delta['text']
-                            yield self._chunk(kwargs['model'], {'content': delta['text']})
+                            yield self._chunk(kwargs['model'], {'content': shown.add(delta['text'])})
+                        elif delta.get('type') == 'thinking_delta' and notes_only:
+                            held += delta['thinking']
+                            yield self._chunk(kwargs['model'], {})
                         elif delta.get('type') == 'thinking_delta':
                             yield self._chunk(kwargs['model'], {'reasoning_content': delta['thinking']})
                         elif native['type'] not in ('message_stop', 'ping'):
@@ -1586,9 +1626,17 @@ class Client:
                 usage = assistants[0]['usage'] if admission.used else final.get('usage')
                 if not isinstance(usage, dict) or not all(isinstance(usage.get(k), (int, float)) for k in ('input_tokens', 'output_tokens')):
                     raise RuntimeError('Native result missing complete token usage')
-                text = ''.join(b.get('text', '') for b in blocks if b.get('type') == 'text')
-                reasoning = ''.join(b.get('thinking', '') for b in blocks if b.get('type') == 'thinking')
-                if not text and not reasoning and not calls:
+                final_text = _ShownText()
+                for b in blocks:
+                    if b.get('type') == 'text':
+                        final_text.add(b.get('text', ''))
+                    elif b.get('type') == 'thinking' and b.get('thinking') in notes:
+                        final_text.note(b['thinking'])
+                text, emitted = final_text.text, shown.text
+                thinking = ''.join(b.get('thinking', '') for b in blocks if b.get('type') == 'thinking' and b.get('thinking') not in notes) or None
+                # With `updates` a reasoning block is empty by design; its signature says that Claude did think.
+                thought = thinking or notes_only and any(b.get('signature') for b in blocks if b.get('type') == 'thinking')
+                if not text and not thought and not calls:
                     result_text = final.get('result')
                     refusal_details = next((a['stop_details'] for a in assistants if isinstance(a.get('stop_details'), dict)), {})
                     logger.warning(
@@ -1613,7 +1661,6 @@ class Client:
                         yield self._chunk(kwargs['model'], {'content': text[len(emitted):]})
                     else:
                         raise RuntimeError('Native final text differs from incremental stream')
-                thinking = ''.join(b.get('thinking', '') for b in blocks if b.get('type') == 'thinking') or None
                 # A turn of thinking alone (no text, no tool call) is Claude stalling, not answering. Hermes promotes a
                 # reasoning-only `stop` to the final answer, which ends the tool loop; left empty, its empty-response
                 # recovery nudges the model on, as before summarized display. The signed thinking still replays.
