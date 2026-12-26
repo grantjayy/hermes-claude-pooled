@@ -39,6 +39,8 @@ Hermes starts a fresh Claude Code process for each turn after it acquires a conc
 
 The plugin replays Hermes history over native stream JSON. It disables native tools, skills, and memory. A local Model Context Protocol helper advertises Hermes tools to native without executing them. Calls without tools do not start the helper. Hermes runs approved tools and feeds their results into the next turn.
 
+An `execute_code` result reaches Claude as the text the script printed. If the script failed, its output was cut, its kernel state was lost or Hermes added a warning, one last line says so: `[execute_code {"status": "error", "exit_code": 1, ...}]`. Hermes' own history keeps the JSON object. A result whose output already contains `[execute_code {` is sent as that JSON, so a printed line cannot pass for the status line.
+
 A request-scoped loopback relay admits the first Messages request. It blocks duplicate generations but permits specific recovery attempts before a usable response. A complete upstream response remains usable if native attempts another generation. Incomplete streams and upstream errors remain failures.
 
 Newer Claude models write most of their notes to the user between tool calls as thinking blocks. The API returns those notes alone or mixed into a summary of the reasoning. When the profile hides reasoning (`display.show_reasoning: false`, with no platform override that shows it) and `display.show_commentary` is on, the provider asks for the notes alone and hands them to Hermes as message text. No reasoning text is stored for those turns. Otherwise it asks for the summary, and the notes stay in the reasoning. `/reasoning show` for one chat does not change the request.
