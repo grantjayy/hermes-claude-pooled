@@ -383,6 +383,25 @@ def telemetry_enabled():
     return isinstance(value, (bool, int)) and bool(value)
 
 
+def wants_progress_updates():
+    """Whether the active profile shows Claude's notes to the user and never its reasoning.
+
+    The API returns the notes alone or mixed into a summary of the reasoning, so a profile that shows reasoning
+    anywhere (``display.show_reasoning``, or a platform's override) keeps the summary, and so does one that turned
+    commentary off (``display.show_commentary``). Unreadable config keeps it too.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        from utils import is_truthy_value
+        display = load_config_readonly()["display"]
+        platforms = [row for row in (display.get("platforms") or {}).values() if isinstance(row, Mapping)]
+        shown = any(is_truthy_value(row.get("show_reasoning"), default=False) for row in platforms)
+        return (is_truthy_value(display.get("show_commentary"), default=True) and not shown
+                and not is_truthy_value(display.get("show_reasoning"), default=True))
+    except Exception:
+        return False
+
+
 MAX_CONCURRENT_SETTING = "max_concurrent"
 MAX_CONCURRENT_DEFAULT = 4
 _bad_limits = set()

@@ -41,6 +41,8 @@ The plugin replays Hermes history over native stream JSON. It disables native to
 
 A request-scoped loopback relay admits the first Messages request. It blocks duplicate generations but permits specific recovery attempts before a usable response. A complete upstream response remains usable if native attempts another generation. Incomplete streams and upstream errors remain failures.
 
+Newer Claude models write most of their notes to the user between tool calls as thinking blocks. The API returns those notes alone or mixed into a summary of the reasoning. When the profile hides reasoning (`display.show_reasoning: false`, with no platform override that shows it) and `display.show_commentary` is on, the provider asks for the notes alone and hands them to Hermes as message text. No reasoning text is stored for those turns. Otherwise it asks for the summary, and the notes stay in the reasoning. `/reasoning show` for one chat does not change the request.
+
 Signed thinking is bound to the history that came before it. If compaction changes that history, the provider asks the API to drop affected thinking blocks instead of failing the turn. It sends the required API beta with adaptive-thinking requests.
 
 For routes pinned to one million tokens, the plugin appends `[1m]` when spawning Claude Code. An unpinned model of a family whose newest pinned model is 1M, and at least as new, runs at 1M as `<id>[1m]` and at 200,000 tokens as the plain id. Other unpinned routes stay at 200,000 tokens. The model picker includes the account's available models without revealing access-gated entries to other accounts.
