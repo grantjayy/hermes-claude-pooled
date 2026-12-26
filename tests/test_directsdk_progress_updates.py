@@ -110,6 +110,24 @@ def test_only_models_that_write_notes_as_thinking_are_asked(tmp_path, model, exp
     assert bodies[0]['thinking']['display'] == expected
 
 
+@pytest.mark.parametrize('extra, effort', [({}, None), ({'reasoning': {'enabled': False}}, 'low'), ({'reasoning': {'effort': 'high'}}, 'high')],
+                         ids=['unset', 'off', 'effort-only'])
+def test_notes_are_shown_whatever_the_effort_setting(tmp_path, extra, effort):
+    """These models cannot turn thinking off, so they write notes at every setting."""
+    display(show_reasoning=False)
+    chunks, message, bodies = run(tmp_path, turn('tool_use', thinking(NOTE, 'sig-note'), call()), request={**OPUS, 'extra_body': extra})
+    assert bodies[0]['thinking']['display'] == 'updates'
+    assert bodies[0].get('output_config', {}).get('effort') == effort
+    assert message.content == streamed(chunks) == NOTE
+
+
+def test_a_request_without_tools_is_unchanged(tmp_path):
+    display(show_reasoning=False)
+    request = {'model': 'claude-opus-5-6', 'messages': REQUEST['messages'], 'extra_body': {'reasoning': {'enabled': False}}}
+    _, _, bodies = run(tmp_path, turn('end_turn', {'type': 'text', 'text': 'A title'}), request=request)
+    assert 'thinking' not in bodies[0]
+
+
 def test_the_updates_display_travels_with_its_beta(profile, tmp_path):
     """The API answers 400 to `updates` without the beta."""
     display(show_reasoning=False)

@@ -445,6 +445,11 @@ def request_body(kwargs, facts=None):
     if unknown_extra:
         raise RequestRejected('Unsupported extra_body fields: ' + ', '.join(sorted(unknown_extra)))
     body = copy.deepcopy(extra)
+    # `updates` leaves the reasoning empty and fills only Claude's notes to the user before a tool call; `summarized`
+    # fills both, with nothing to tell them apart, so the notes stay hidden as reasoning.
+    updates = bool(kwargs.get('tools')) and writes_progress_updates(kwargs.get('model'), facts) and wants_progress_updates()
+    adaptive = {'type': 'adaptive', 'display': 'updates' if updates else 'summarized',
+                'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
     reasoning = body.pop('reasoning', None)
     if reasoning is not None:
         if not isinstance(reasoning, dict) or set(reasoning) - {'enabled', 'effort'}:
@@ -478,13 +483,12 @@ def request_body(kwargs, facts=None):
                 # that 400 is refused by the one-request admission, so every later turn fails.
                 # `drop_block` drops just the bound blocks. The spawn adds its beta (THINKING_BINDING_BETA);
                 # older adaptive routes (Opus 5, Sonnet 5) accept the field and never bind.
-                # `updates` leaves the reasoning empty and fills only Claude's notes to the user between tool calls;
-                # `summarized` fills both, with nothing to tell them apart, so the notes stay hidden as reasoning.
-                updates = writes_progress_updates(kwargs.get('model'), facts) and wants_progress_updates()
-                body['thinking'] = {'type': 'adaptive', 'display': 'updates' if updates else 'summarized',
-                                    'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
+                body['thinking'] = adaptive
             if effort:
                 body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
+    if updates:
+        # These models think with no effort set, or with reasoning off, and write their notes then too.
+        body.setdefault('thinking', adaptive)
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
