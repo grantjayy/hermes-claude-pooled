@@ -464,3 +464,91 @@ def test_proxy_mode_never_runs_the_model_facts_handshake(tmp_path, monkeypatch, 
         assert not log.exists() and not facts.exists()
     else:
         assert 'auth status' in log.read_text() and facts.exists()
+
+
+
+def _fake_claude(tmp_path, ending):
+    """A fake Claude Code that records its pid, reads its first frame, then runs ``ending``."""
+    script, log = tmp_path / 'claude.py', tmp_path / 'pid'
+    script.write_text('import os, sys, time\nopen(os.environ["TURN_LOG"], "w").write(str(os.getpid()))\n'
+                      'sys.stdin.readline()\n' + ending + '\n', encoding='utf-8')
+    return script, log
+
+
+def _proxied_client(tmp_path, script, log, **kwargs):
+    import directsdk
+
+    config = tmp_path / 'login'
+    config.mkdir(exist_ok=True)
+    env = _proxy_env(url='http://127.0.0.1:9', PATH=os.defpath, HOME=str(tmp_path), USERPROFILE=str(tmp_path),
+                     CLAUDE_CONFIG_DIR=str(config), TURN_LOG=str(log))
+    if os.name == 'nt':
+        env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+    return directsdk.Client(command=[sys.executable, str(script)], env=env, **kwargs), config
+
+
+def _until(check, seconds, what):
+    import time
+
+    end = time.monotonic() + seconds
+    while not check():
+        assert time.monotonic() < end, what
+        time.sleep(0.02)
+
+
+def test_proxy_mode_cancel_never_waits_out_a_local_login_refresh(tmp_path):
+    """Upstream lets a cancelled Claude Code finish saving a refreshed login first (#864). A proxy-mode child signs in
+    with the proxy key, so a live refresh lock in its config dir is another Claude Code's: the cancel kills at once."""
+    import psutil
+
+    script, log = _fake_claude(tmp_path, 'time.sleep(120)')
+    client, config = _proxied_client(tmp_path, script, log)
+    lock = config / '.oauth_refresh.lock'
+    lock.mkdir()
+    stop = threading.Event()
+
+    def refreshing():  # another Claude Code bumping its lock, as during a token round trip
+        while not stop.wait(0.1):
+            os.utime(lock)
+    threading.Thread(target=refreshing, daemon=True).start()
+    errors = []
+
+    def turn():
+        try:
+            client.create(model='sonnet', messages=[{'role': 'user', 'content': 'hi'}])
+        except BaseException as error:
+            errors.append(error)
+    thread = threading.Thread(target=turn, daemon=True)
+    thread.start()
+    pid = None
+    try:
+        _until(lambda: log.exists() and log.read_text(), 20, 'the fake claude never started')
+        pid = int(log.read_text())
+        client.cancel()
+        thread.join(10)
+        assert not thread.is_alive() and str(errors[0]) == 'Claude request cancelled'
+        _until(lambda: not psutil.pid_exists(pid), 2, 'a proxy-mode cancel waited out a refresh it does not own')
+        assert lock.exists()
+    finally:
+        stop.set()
+        if pid and psutil.pid_exists(pid):
+            psutil.Process(pid).kill()
+
+
+def test_proxy_mode_never_refuses_a_pooled_console_key(tmp_path):
+    """A pooled Console API key would bill API usage as a login; proxy mode uses no pooled login, so it starts Claude
+    Code instead of refusing with the Console-key hint."""
+    import directsdk
+    import directsdk_setup
+
+    script, log = _fake_claude(tmp_path, "sys.stderr.write('fixture exit\\n'); sys.exit(3)")
+    console_key = directsdk_setup.CONSOLE_API_KEY_PREFIX + 'fixture' + 'x' * 24
+    client, _ = _proxied_client(tmp_path, script, log, api_key=console_key)
+    try:
+        with pytest.raises(Exception) as raised:
+            client.create(model='sonnet', messages=[{'role': 'user', 'content': 'hi'}])
+    finally:
+        client.close()
+    assert not isinstance(raised.value, directsdk_setup.ClaudeCodeLoggedOut), raised.value
+    assert log.exists() and log.read_text(), 'Claude Code never started'
+    assert 'native exit code 3' in str(raised.value)

@@ -15,6 +15,7 @@ import pytest
 import directsdk
 from directsdk_setup import LOGGED_OUT_HINT
 from test_directsdk import FAKE, _wait_gone
+from test_finished_answer import ask  # noqa: F401  (fixture)
 
 # A replayed history: the first user frame waits for native's zero-turn acknowledgment.
 HISTORY = [{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'ok'},
@@ -281,3 +282,55 @@ def test_healthy_turn_whose_drain_lags_cleanup_signals_nothing(tmp_path, monkeyp
     assert result.choices[0].message.content == 'hello\n'
     assert not drains[0].thread.is_alive()
     assert drains[0]._pipe.closed
+
+
+
+def test_a_kept_answer_never_logs_native_stderr(ask, caplog):
+    """Upstream logs native's stderr when it keeps an answer Claude Code never closed with its result line. Here the
+    stderr tail feeds failure messages only (NativeStderr) and never reaches a log."""
+    import logging
+    from test_finished_answer import said
+
+    with caplog.at_level(logging.WARNING, logger=directsdk.logger.name):
+        chunks = ask("sys.stderr.write('fixture native stderr\\n'); sys.stderr.flush(); os._exit(1)")
+    assert said(chunks) == 'the whole answer'
+    assert any('without its result line' in record.getMessage() for record in caplog.records)
+    assert not any('fixture native stderr' in record.getMessage() for record in caplog.records)
+
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows select() takes only sockets; a straggler there keeps the blocking drain until it exits')
+def test_the_fast_hand_off_ends_a_stderr_drain_a_descendant_still_holds(ask, tmp_path, monkeypatch):
+    """A clean answer returns at native's result line and the hand-off reaps native later. A descendant that inherited
+    stderr outlives native: the hand-off must still end the drain and close the pipe (NativeStderr.stop)."""
+    import time
+    from test_finished_answer import said
+
+    drains = []
+
+    class Observed(directsdk.NativeStderr):
+        def __init__(self, pipe):
+            super().__init__(pipe)
+            drains.append(self)
+
+    monkeypatch.setattr(directsdk, 'NativeStderr', Observed)
+    pids = tmp_path / 'descendant'
+    ending = ('import subprocess\n'
+              "child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], stdin=subprocess.DEVNULL,"
+              ' stdout=subprocess.DEVNULL, start_new_session=True)\n'
+              f'open({str(pids)!r}, "w").write(str(child.pid))\n'
+              "out({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1,"
+              " 'usage': {'input_tokens': 1, 'output_tokens': 4}})\n"
+              'sys.exit(0)\n')
+    try:
+        chunks = ask(ending)
+        assert said(chunks) == 'the whole answer'
+        end = time.monotonic() + 15
+        while drains[0].thread.is_alive():
+            assert time.monotonic() < end, 'the hand-off left the stderr drain running behind a descendant'
+            time.sleep(0.05)
+        assert drains[0]._pipe.closed
+    finally:
+        if pids.exists():
+            os.kill(int(pids.read_text()), signal.SIGKILL)
+            assert _wait_gone(int(pids.read_text()))
