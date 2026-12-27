@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Claude now reads an `execute_code` result as the text the script printed, not as the JSON object Hermes stores. Escaped line breaks and quotes cost 4% to 9% more tokens on real results. A result that failed, was cut, lost its kernel state or carries a warning ends with one status line, `[execute_code {...}]`. Stored conversations keep the JSON, and results of other tools are sent as before. The first request of each open conversation after the update writes its prompt cache again.
+
 ### Fixed
 
 - Claude's notes to the user between tool calls now reach the chat. Opus 5.5, Sonnet 5.5, Fable 5 and later write most of them as `thinking` blocks ("progress updates"), and the plugin asked for `thinking.display: summarized`, which fills those blocks and the reasoning alike, so Hermes filed the notes as hidden reasoning. A profile with `display.show_reasoning: false` and commentary on now asks for `display: updates` with its beta header: reasoning comes back empty, and each note becomes message text just before its tool call. Signed blocks still replay as received. Everywhere else the request is unchanged.
