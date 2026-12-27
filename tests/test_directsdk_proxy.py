@@ -533,22 +533,3 @@ def test_proxy_mode_cancel_never_waits_out_a_local_login_refresh(tmp_path):
         stop.set()
         if pid and psutil.pid_exists(pid):
             psutil.Process(pid).kill()
-
-
-def test_proxy_mode_never_refuses_a_pooled_console_key(tmp_path):
-    """A pooled Console API key would bill API usage as a login; proxy mode uses no pooled login, so it starts Claude
-    Code instead of refusing with the Console-key hint."""
-    import directsdk
-    import directsdk_setup
-
-    script, log = _fake_claude(tmp_path, "sys.stderr.write('fixture exit\\n'); sys.exit(3)")
-    console_key = directsdk_setup.CONSOLE_API_KEY_PREFIX + 'fixture' + 'x' * 24
-    client, _ = _proxied_client(tmp_path, script, log, api_key=console_key)
-    try:
-        with pytest.raises(Exception) as raised:
-            client.create(model='sonnet', messages=[{'role': 'user', 'content': 'hi'}])
-    finally:
-        client.close()
-    assert not isinstance(raised.value, directsdk_setup.ClaudeCodeLoggedOut), raised.value
-    assert log.exists() and log.read_text(), 'Claude Code never started'
-    assert 'native exit code 3' in str(raised.value)

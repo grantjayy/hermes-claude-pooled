@@ -1673,13 +1673,18 @@ class Client:
                 deadline = time.monotonic() + timeout
                 phase = 'history_replay'
                 last_event_type = None
+                grace_cut = False  # the deadline is upstream's result grace, not the idle limit
                 def receive():
-                    nonlocal deadline, last_event_type
+                    nonlocal deadline, last_event_type, grace_cut
                     while True:
                         if request.cancelled.is_set():
                             raise RuntimeError('Claude request cancelled')
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
+                            if grace_cut:
+                                # Private fork: the idle-timeout ERROR names a stalled turn. A finished answer whose
+                                # result line never came is kept below and logged as such.
+                                raise TimeoutError('Claude request timed out')
                             logger.error(
                                 'Claude native idle timeout model=%s phase=%s idle_limit_s=%s native_pid=%s last_event=%s upstream_used=%s upstream_status=%s',
                                 kwargs['model'], phase, timeout, getattr(p, 'pid', None), last_event_type,
@@ -1694,7 +1699,7 @@ class Client:
                             # The offending stdout line is the whole diagnosis (a shim banner, a stray print); keep it.
                             raise RuntimeError('Invalid native stream-json output: ' + repr((getattr(event, 'doc', None) or str(event))[:300])) from event
                         last_event_type = event.get('type') if isinstance(event, dict) else 'eof'
-                        deadline = time.monotonic() + timeout
+                        deadline, grace_cut = time.monotonic() + timeout, False
                         return event
                 # A child that stops reading stdin blocks a plain write past the timeout: kill it then.
                 watch = _StdinWatch(timeout, request.cancel)
@@ -1756,7 +1761,9 @@ class Client:
                 fast = unfinished = False
                 while True:
                     if not results and _answered(request.admission, stopped, native_error):
-                        deadline = min(deadline, time.monotonic() + RESULT_GRACE_S)
+                        grace_end = time.monotonic() + RESULT_GRACE_S
+                        if grace_end < deadline:
+                            deadline, grace_cut = grace_end, True
                     try:
                         event = receive()
                     except (RuntimeError, TimeoutError):

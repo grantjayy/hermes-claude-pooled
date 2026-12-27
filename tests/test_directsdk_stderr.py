@@ -334,3 +334,34 @@ def test_the_fast_hand_off_ends_a_stderr_drain_a_descendant_still_holds(ask, tmp
         if pids.exists():
             os.kill(int(pids.read_text()), signal.SIGKILL)
             assert _wait_gone(int(pids.read_text()))
+
+
+
+def test_a_kept_answer_from_a_hung_claude_logs_no_idle_timeout(ask, caplog):
+    """Upstream shortens the deadline to its result grace once the answer is complete, and keeps the answer when
+    Claude Code hangs. The fork's idle-timeout ERROR is for a stalled turn, so this path must not log it."""
+    import logging
+    from test_finished_answer import said
+
+    with caplog.at_level(logging.WARNING, logger=directsdk.logger.name):
+        chunks = ask('time.sleep(60)')
+    assert said(chunks) == 'the whole answer'
+    assert any('hung after a complete answer' in record.getMessage() for record in caplog.records)
+    assert not any('idle timeout' in record.getMessage() for record in caplog.records)
+
+
+def test_a_stalled_claude_still_logs_the_idle_timeout(tmp_path, caplog):
+    """Guard: a turn that never answers still logs the fork's idle-timeout diagnosis with the real limit."""
+    import logging
+
+    native = tmp_path / 'native.py'
+    native.write_text('import sys, time\nsys.stdin.readline()\ntime.sleep(60)\n')
+    client = directsdk.Client(command=[sys.executable, str(native)], env={'PATH': os.defpath, 'HOME': str(tmp_path)},
+                              timeout=1)
+    try:
+        with caplog.at_level(logging.ERROR, logger=directsdk.logger.name), pytest.raises(TimeoutError):
+            client.create(model='sonnet', messages=[{'role': 'user', 'content': 'go'}])
+    finally:
+        client.close()
+    assert any('Claude native idle timeout' in record.getMessage() and 'idle_limit_s=1 ' in record.getMessage()
+               for record in caplog.records)
