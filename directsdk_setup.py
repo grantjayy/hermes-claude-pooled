@@ -35,13 +35,14 @@ except ImportError:
     from process_tree import no_window_kwargs
 
 try:
-    from . import cli_facts, extra_usage
+    from . import cli_facts, extra_usage, plan_history
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from .process_tree import kill_process_tree, own_process_group, unreaped
 except ImportError:
     import cli_facts
     import extra_usage
+    import plan_history
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from process_tree import kill_process_tree, own_process_group, unreaped
@@ -765,7 +766,8 @@ def login_evidence(env=None):
     ``(False, None)``: a setup-token in the child's env, or the ``oauthAccount`` Claude Code writes to its
     ``.claude.json`` at sign-in and removes at sign-out (on every OS: the macOS Keychain holds only the token).
     Account metadata only; no token is read. A profile running on pooled logins answers for the pool: core serves
-    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says."""
+    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says.
+    With no local login, ``gateway_handles_login`` answers for a profile whose ``upstream_url`` gateway signs in."""
     # Private proxy mode: the proxy key is the login, whatever local or pooled login exists; a broken pair is none.
     try:
         if proxy_routing(dict(os.environ if env is None else env))[1] is not None:
@@ -789,8 +791,13 @@ def login_evidence(env=None):
     try:
         account = json.loads(state.read_text(encoding="utf-8")).get("oauthAccount")
     except (OSError, ValueError, AttributeError):
-        return False, None
-    return (True, f"Claude login in {folder or _config_dir(child)}") if isinstance(account, dict) and account else (False, None)
+        account = None
+    if isinstance(account, dict) and account:
+        return True, f"Claude login in {folder or _config_dir(child)}"
+    # The user's own statement, never inferred from the URL (#1048): a gateway may still need a local login.
+    if _setting("gateway_handles_login") is True and _setting("upstream_url"):
+        return True, "sign-in handled by the upstream_url gateway (gateway_handles_login)"
+    return False, None
 
 
 def apply_traffic_policy(env, telemetry=None):
@@ -1392,7 +1399,9 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
         return None, str(error)
     limits, reason = _ask_usage(resolved, child, env, upstream, timeout)
     if limits is not None:
-        extra_usage.observe_usage(extra_usage.account_key(child), limits, threshold=extra_usage.reserve_percent(_setting))
+        key = extra_usage.account_key(child)
+        extra_usage.observe_usage(key, limits, threshold=extra_usage.reserve_percent(_setting))
+        extra_usage.share(key, _setting)  # a limit that reset early: the other processes check again too
     return limits, reason
 
 
@@ -1617,5 +1626,7 @@ def check_extra_usage(resolved, env, upstream, timeout=8):
 
 
 def observe_rate_limit(env, summary):
-    """Feed one native ``rate_limit_event`` summary into the profile's extra-usage policy."""
-    extra_usage.observe(extra_usage.account_key(env), summary, _setting)
+    """Feed one native ``rate_limit_event`` summary into the profile's extra-usage policy and plan-limit history."""
+    key = extra_usage.account_key(env)
+    extra_usage.observe(key, summary, _setting)
+    plan_history.record(key, summary, _setting)

@@ -11,7 +11,44 @@
 - Claude's notes to the user between tool calls now reach the chat. Opus 5.5, Sonnet 5.5, Fable 5 and later write most of them as `thinking` blocks ("progress updates"), and the plugin asked for `thinking.display: summarized`, which fills those blocks and the reasoning alike, so Hermes filed the notes as hidden reasoning. A profile with `display.show_reasoning: false` and commentary on now asks for `display: updates` with its beta header: reasoning comes back empty, and each note becomes message text just before its tool call. Signed blocks still replay as received. Everywhere else the request is unchanged.
 - After Hermes compacts a conversation, the turns it keeps no longer replay signed thinking against the rewritten history. Claude 5.5 models, Fable and Mythos 5.2 bind each thinking block to the system prompt, tools and messages before it. With the API default, that stale reasoning either reached the model unchanged or failed the request with `The block is bound to a different conversation`, and the relay refused Claude Code's strip-and-retry, so every later turn of the session failed. Adaptive-thinking requests now send `thinking.block_binding.prefix_mismatch_behavior: drop_block`, and the relay logs each drop (`API dropped N replayed thinking block(s)`).
 - Requests that reach Anthropic without a proxy in between (a Claude login on the host) no longer fail with `400 thinking.adaptive.block_binding: Extra inputs are not permitted`. The API accepts that field only with the `thinking-binding-controls-2026-08-01` beta, and Claude Code sends that beta only to a first-party base URL, never to the plugin's relay. Turns that ask for adaptive thinking now pass the beta to Claude Code through `ANTHROPIC_BETAS`, after any betas the host already sets.
+
+## [0.5.14] - 2026-12-29
+
+### Changed
+
+- "Native history replay not supported" now says what Claude Code answered instead: its version and path, the turn count, the error text (credentials and addresses masked) and whether a model request was sent. It also says when that Claude Code is too old for the plugin (#1293).
+
+## [0.5.13] - 2026-12-28
+
+### Added
+
+- Plan-limit history, off by default: with `plan_history_days` set, each change in the plan windows Claude Code reports with every request (5-hour and weekly use, resets, status, extra-usage state) is appended to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home. The login is a one-way hash; no message text; nothing is sent anywhere (#868 by @curiouscleo).
+
+### Changed
+
+- Hermes is told the moment Claude starts thinking, so the chat says "Thinking" instead of "Waiting for" until the summary arrives. Anthropic sends that summary only when the thinking is over, seconds later. Needs a Hermes version that reads the new mark; older ones behave as before.
+- The README says what changing the reasoning effort in the middle of a chat costs: the history after the first message is written to the cache once more (#859 by @jogirules).
+
+### Fixed
+
+- With `extra_usage: ask` or `stop`, a plan limit that one Hermes process reaches (gateway, Desktop, CLI or cron) now makes the profile's other processes check again before their next request. Each learned it on its own before, so each could still send a request billed as extra usage (#398).
+
+## [0.5.12] - 2026-12-27
+
+### Added
+
+- `gateway_handles_login` (off by default): with an `upstream_url` gateway that supplies the Claude credential itself, the Desktop model picker lists Claude's models although this machine has no Claude login. Since 0.5.5 the provider disappeared there (#1048).
+
+### Changed
+
+- The README and the setting's description say that `extra_usage: ask` and `stop` refuse a `claude setup-token` login, because Claude Code reports no plan limits for a token when asked (#1062).
+
+### Fixed
+
 - Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.
+- An answer that came back unstreamed is also kept when Claude Code exits or hangs before its closing line. No `message_stop` follows such an answer, so the request failed and the same answer was paid for again.
+- An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before, between and after those parts and while Claude thinks nothing changes, nor behind `upstream_url`.
+- With one Claude login, a sign-in refresh that lost a race with another Claude Code process no longer ends the turn at once: when Claude Code still reports the login as signed in and nothing was sent or shown yet, the request is tried once more. A second failure shows the sign-in message as before (#1089).
 
 ## [0.5.11] - 2026-12-26
 

@@ -59,6 +59,17 @@ def test_exit_before_replay_ack_names_exit_code_and_stderr(tmp_path):
     assert _tail(error) == 'boom: test stderr'
 
 
+def test_unacknowledged_replay_names_what_came_back_and_the_stderr_tail(tmp_path):
+    """Private fork: upstream's replay refusal takes its stderr text from NativeStderr, as every native failure does."""
+    ack = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1, 'result': 'ran'})
+    script = ('import sys, time\nsys.stdin.readline()\n'
+              "sys.stderr.write('refused: fixture\\n')\nsys.stderr.flush()\ntime.sleep(.5)\n"
+              f'print({ack!r}, flush=True)\ntime.sleep(60)\n')
+    error = _failure(tmp_path, script)
+    assert str(error).startswith('Native history replay not supported: expected zero-turn acknowledgment, got num_turns 1')
+    assert _tail(error) == 'refused: fixture'
+
+
 def test_stderr_tail_keeps_only_the_last_4096_bytes(tmp_path):
     lines = b''.join(b'line-%04d %s\n' % (i, b'x' * 40) for i in range(10_240 // 51 + 1))
     assert len(lines) > 10_000

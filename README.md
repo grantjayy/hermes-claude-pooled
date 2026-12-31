@@ -48,7 +48,9 @@ plugins:
         extra_usage: notify
         extra_usage_allowed_until: ""
         extra_usage_reserve_percent: ""
+        plan_history_days: 0
         upstream_url: ""
+        gateway_handles_login: false
         upstream_proxy: ""
         upstream_ca_file: ""
 ```
@@ -60,7 +62,9 @@ plugins:
 - `extra_usage`: Set direct-mode behavior for paid extra usage: `allow`, `notify`, `ask`, or `stop`.
 - `extra_usage_allowed_until`: Set an ISO 8601 expiry for allowing extra usage in `ask` mode.
 - `extra_usage_reserve_percent`: Refuse a direct-mode request at this plan usage percentage in `ask` or `stop` mode when extra usage is on.
+- `plan_history_days`: Keep this many days of plan-limit history in the profile's Hermes home. `0` turns it off. In proxy mode the recorded windows describe whichever account the proxy selected.
 - `upstream_url`: Send direct-mode Messages requests to an organization gateway. Empty uses Anthropic.
+- `gateway_handles_login`: Keep Claude's models in the Desktop picker in direct mode when the `upstream_url` gateway supplies the Claude credential. It changes only what is listed.
 - `upstream_proxy`: Use an HTTP CONNECT proxy in direct mode. Put its credentials in `CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_AUTH` if required.
 - `upstream_ca_file`: Add a PEM certificate authority bundle for direct-mode upstream connections.
 
