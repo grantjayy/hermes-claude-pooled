@@ -41,6 +41,11 @@ def _is_claude(path):
 _KEPT_NAMES = frozenset((
     "PATH", "HOME", "TMPDIR", "LANG", "TERM", "TZ", "USER", "LOGNAME", "SHELL", "VIRTUAL_ENV", "CI", "GITHUB_ACTIONS",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "HERMES_AGENT_REPO",
+    "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONHASHSEED", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONUNBUFFERED", "PYTHONWARNINGS",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_DEBUG_TEMPROOT", "PYTEST_VERSION",
+    "PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID",
     # Windows cannot start a process or find its folders without these.
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME", "APPDATA",
     "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
@@ -62,7 +67,7 @@ def _run_as_on_a_machine_without_claude_code():
     # for a pytest run from inside it, and every other key: a failing test can print its environment, and pytest then
     # writes it into the log. A test that needs a name sets it.
     for name in list(os.environ):
-        if name.upper() not in _KEPT_NAMES and not name.upper().startswith(("LC_", "PYTHON", "PYTEST_")):
+        if name.upper() not in _KEPT_NAMES:
             del os.environ[name]
     # No background model-facts refresh or Claude Code update from the suite's fake CLIs; a test of either unsets it.
     os.environ["_CLAUDE_DIRECTSDK_NO_BACKGROUND"] = "1"
